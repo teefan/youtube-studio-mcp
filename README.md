@@ -1,5 +1,7 @@
 # youtube-studio-mcp
 
+[![CI](https://github.com/teefan/youtube-studio-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/teefan/youtube-studio-mcp/actions/workflows/ci.yml)
+
 An [MCP](https://modelcontextprotocol.io) server that gives an LLM a YouTube
 Studio-style control surface: channel analytics, video and Shorts uploads,
 metadata edits, thumbnails, captions, comments, playlists, and quota
