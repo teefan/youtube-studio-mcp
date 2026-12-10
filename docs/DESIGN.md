@@ -178,6 +178,14 @@ instead of raw tracebacks.
 
 - YouTube's API defaults `privacyStatus` to `public` when omitted — a footgun.
   The server always sets it, defaulting to `private`.
+- `made_for_kids` is required, not defaulted: it is a legal audience
+  declaration. The server refuses uploads that do not state it.
+- `contains_synthetic_media` is accepted on upload. Because the API does not
+  return it, `youtube_update_video` requires an explicit value whenever status
+  fields change; otherwise an existing AI/synthetic disclosure could be lost.
+- `youtube_set_thumbnail` checks `processingDetails.processingStatus` first and
+  refuses while processing, because YouTube may silently ignore an early
+  thumbnail for a Short.
 - Resumable upload, 8 MiB chunks, progress logged to stderr every ~10%.
 - `status.uploadStatus` is returned immediately; processing can take minutes.
   The LLM is told to poll `youtube_get_video`, not to block the upload call.
@@ -259,7 +267,10 @@ wrong because the ledger cannot see other consumers of the same project quota.
 
 Tool-level validation (`ToolInputError`) happens before any API call for things
 like privacy values, dates, file size/extension, comment ID lists, and missing
-required fields.
+required fields. `guarded()` also converts local `ValueError`/`TypeError`/
+`OSError` failures into readable tool output and logs unexpected exceptions
+instead of leaking tracebacks. Non-idempotent inserts are sent with retries
+disabled so a 5xx retry cannot duplicate a comment, playlist, or caption track.
 
 ## 10. Transports and concurrency
 
@@ -288,6 +299,10 @@ Assumptions:
 Mitigations:
 
 - Private-by-default uploads; `confirm_public` gate.
+- Explicit `made_for_kids` declaration on every upload (no silent default).
+- Explicit `contains_synthetic_media` value on status-changing updates, so a
+  write-only AI/synthetic disclosure is not dropped.
+- Thumbnail sets are refused while YouTube is still processing the video.
 - Preview + `confirm=True` for permanent deletion.
 - Destructive/read-only annotations for hosts that enforce them.
 - `YTSTUDIO_READ_ONLY=1` local write ban.
@@ -309,7 +324,8 @@ Residual risks:
   permissions, upload body construction, publish-at normalization, date-range
   resolution, analytics table formatting, quota mapping/ledger, media path
   validation, Shorts heuristics, tool registry/annotations.
-- No live API calls in tests. `pytest` and `ruff` run in CI-less local mode.
+- No live API calls in tests. `pytest` and `ruff` run in GitHub Actions
+  (`.github/workflows/ci.yml`) and locally.
 - A manual smoke path:
   1. `ytstudio doctor`
   2. MCP client → `youtube_account_summary`
@@ -370,9 +386,9 @@ Residual risks:
    week-over-week comparisons.
 5. **OAuth verification.** For personal use, Testing is fine but re-auth is
    weekly. Document the operational trade-off clearly (done in README).
-6. **Upload defaults.** `made_for_kids=False` is a legal declaration. Should the
-   tool force an explicit choice instead of defaulting? Current default is
-   practical but should be revisited before public distribution.
+6. **Upload defaults.** Resolved: `made_for_kids` is now required, with no
+   silent default, because it is a legal audience declaration. The tool docs
+   and server instructions explain the choice.
 7. **Account switching UX.** One server per alias is safe but duplicates the tool
    list in the client. A future host-side account picker or MCP session-scoped
    account selector could reduce context cost without allowing cross-channel

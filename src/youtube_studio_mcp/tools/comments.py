@@ -12,6 +12,7 @@ from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.tools.common import DESTRUCTIVE_TOOL, READ_TOOL, WRITE_TOOL, guarded
 
 MODERATION_STATUSES = {"published", "heldForReview", "rejected"}
+LIST_MODERATION_STATUSES = {"published", "heldForReview"}
 
 
 def _comment_line(comment: dict, *, indent: str = "") -> str:
@@ -76,6 +77,43 @@ def validate_moderation(status: str, ban_author: bool, confirm: bool) -> str:
     return status
 
 
+def validate_list_moderation(status: str) -> str:
+    """Validate the moderation filter supported by commentThreads.list."""
+    status = (status or "").strip()
+    if not status:
+        return ""
+    if status not in LIST_MODERATION_STATUSES:
+        raise ToolInputError(
+            "moderation_status must be published or heldForReview. YouTube cannot list "
+            "rejected comments through this method, and likelySpam is deprecated."
+        )
+    return status
+
+
+def set_comment_moderation(
+    api: Any,
+    comment_ids: list[str],
+    status: str,
+    *,
+    ban_author: bool = False,
+) -> Any:
+    """Apply a moderation status using the API's repeated ``id`` parameter."""
+    request = (
+        api.youtube()
+        .comments()
+        .setModerationStatus(
+            id=comment_ids,
+            moderationStatus=status,
+            banAuthor=bool(ban_author),
+        )
+    )
+    return api.execute(
+        "comments.setModerationStatus",
+        request,
+        detail=f"{len(comment_ids)} comments -> {status}",
+    )
+
+
 def register(mcp: MCPServer, ctx: AppContext) -> None:
     @mcp.tool(annotations=READ_TOOL)
     @guarded
@@ -92,11 +130,12 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
 
         Args:
             video_id: Limit to one video; omit for all videos on the channel.
-            max_results: Threads to return (1-50, default 20).
+            max_results: Threads to return (1-100, default 20).
             include_replies: Include the replies bundled with each thread.
             order: time (newest first) or relevance (video-specific only).
             search_terms: Optional words to filter comments.
-            moderation_status: Filter by published, heldForReview, likelySpam, or rejected.
+            moderation_status: published (default) or heldForReview. YouTube cannot
+                list rejected comments through this method; likelySpam is deprecated.
             page_token: Opaque token from a previous call.
 
         The authenticated account must own the channel or have moderator access.
@@ -111,7 +150,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             raise ToolInputError("order=relevance requires a video_id")
         if order == "relevance" and search_terms.strip():
             raise ToolInputError("search_terms cannot be combined with order=relevance")
-        max_results = max(1, min(int(max_results), 50))
+        max_results = max(1, min(int(max_results), 100))
         params: dict[str, Any] = {
             "part": "snippet,replies" if include_replies else "snippet",
             "maxResults": max_results,
@@ -125,12 +164,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         if search_terms.strip():
             params["searchTerms"] = search_terms.strip()
         if moderation_status:
-            moderation_status = moderation_status.strip()
-            if moderation_status not in {"published", "heldForReview", "likelySpam", "rejected"}:
-                raise ToolInputError(
-                    "moderation_status must be published, heldForReview, likelySpam, or rejected"
-                )
-            params["moderationStatus"] = moderation_status
+            params["moderationStatus"] = validate_list_moderation(moderation_status)
         if page_token:
             params["pageToken"] = page_token
 
@@ -219,13 +253,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         """
         ids = _validate_comment_ids(comment_ids)
         status = validate_moderation(status, ban_author, confirm)
-        ctx.api.execute(
-            "comments.setModerationStatus",
-            ctx.api.youtube()
-            .comments()
-            .setModerationStatus(ids=ids, moderationStatus=status, banAuthor=bool(ban_author)),
-            detail=f"{len(ids)} comments -> {status}",
-        )
+        set_comment_moderation(ctx.api, ids, status, ban_author=ban_author)
         suffix = " The author was also banned." if ban_author else ""
         permanence = " This rejection is permanent." if status == "rejected" else ""
         return f"Set moderation status to {status} for {len(ids)} comment(s).{suffix}{permanence}"

@@ -6,6 +6,7 @@ from youtube_studio_mcp.formatting import (
     format_number,
     table,
     truncate,
+    utf16_len,
 )
 
 
@@ -39,3 +40,11 @@ def test_truncate_collapses_whitespace() -> None:
 def test_format_date() -> None:
     assert format_date("2026-12-10T11:22:33Z") == "2026-12-10 11:22 UTC"
     assert format_date("not-a-date") == "not-a-date"
+
+
+def test_utf16_len_counts_surrogate_pairs() -> None:
+    assert utf16_len("abc") == 3
+    assert utf16_len("ế") == 1
+    assert utf16_len("😀") == 2
+    assert utf16_len("😀" * 50) == 100
+    assert utf16_len(None) == 0

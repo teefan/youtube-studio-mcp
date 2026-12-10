@@ -42,7 +42,13 @@ YouTube APIs. Typical workflow:
 - Before uploading, call `youtube_probe_media` to check duration/aspect and get
   a Shorts hint. Uploads default to private; never make a video public without
   explicit user confirmation (`confirm_public=True`).
+- `made_for_kids` is a legal audience declaration. Decide it explicitly for
+  every upload; the tool refuses to guess.
+- Set `contains_synthetic_media=True` when narration uses a cloned or synthetic
+  voice. On updates, pass it explicitly whenever you change status fields,
+  because YouTube does not return it.
 - Finish uploads with `youtube_set_thumbnail` and `youtube_upload_caption`.
+  Wait until processing succeeds before setting a thumbnail on a Short.
 - Destructive tools require confirm=True and should only be used when the user
   explicitly asks; deletion through the API is permanent.
 - `youtube_quota_usage` shows this machine's estimated quota use. search.list

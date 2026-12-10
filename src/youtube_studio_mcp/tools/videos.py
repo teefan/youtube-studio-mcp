@@ -15,6 +15,7 @@ from youtube_studio_mcp.formatting import (
     format_number,
     table,
     truncate,
+    utf16_len,
     video_url,
 )
 from youtube_studio_mcp.mcp_context import AppContext
@@ -52,6 +53,35 @@ def _normalize_publish_at(value: str | None) -> str | None:
     return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def validate_status_update(status_changes: bool, contains_synthetic_media: bool | None) -> None:
+    """Protect the write-only AI disclosure when any status field changes."""
+    if status_changes and contains_synthetic_media is None:
+        raise ToolInputError(
+            "contains_synthetic_media cannot be read back from YouTube. Pass it "
+            "explicitly as True or False whenever you change status fields, so an "
+            "existing AI/synthetic-content disclosure is not lost."
+        )
+
+
+def thumbnail_readiness(video: dict) -> str | None:
+    """Return a blocking message while YouTube is still processing a video."""
+    details = video.get("processingDetails") or {}
+    status = details.get("processingStatus")
+    if not status or status == "succeeded":
+        return None
+    if status in {"failed", "terminated"}:
+        reason = details.get("processingFailureReason") or "unknown reason"
+        return (
+            f"YouTube processing {status} ({reason}). Fix the source file and upload "
+            "again before setting a thumbnail."
+        )
+    return (
+        f"YouTube is still processing this video (processingStatus={status}). Wait "
+        "until processing succeeds before setting a thumbnail; for Shorts, YouTube "
+        "may silently ignore an early thumbnail."
+    )
+
+
 def build_upload_body(
     *,
     title: str,
@@ -60,7 +90,7 @@ def build_upload_body(
     category_id: str,
     privacy_status: str,
     publish_at: str | None,
-    made_for_kids: bool,
+    made_for_kids: bool | None,
     contains_synthetic_media: bool | None,
     license: str | None,
     embeddable: bool,
@@ -71,14 +101,24 @@ def build_upload_body(
     title = (title or "").strip()
     if not title:
         raise ToolInputError("title is required")
-    if len(title) > 100:
-        raise ToolInputError(f"title is {len(title)} characters; YouTube allows at most 100")
-    if len(description or "") > 5000:
+    title_length = utf16_len(title)
+    if title_length > 100:
+        raise ToolInputError(
+            f"title is {title_length} UTF-16 code units; YouTube allows at most 100"
+        )
+    description = description or ""
+    if utf16_len(description) > 5000:
         raise ToolInputError("description exceeds YouTube's 5,000-character limit")
 
     clean_tags = [str(tag).strip() for tag in (tags or []) if str(tag).strip()]
-    if clean_tags and sum(len(tag) for tag in clean_tags) + len(clean_tags) - 1 > 500:
+    if clean_tags and sum(utf16_len(tag) for tag in clean_tags) + len(clean_tags) - 1 > 500:
         raise ToolInputError("tags exceed YouTube's 500-character limit")
+
+    if made_for_kids is None:
+        raise ToolInputError(
+            "made_for_kids must be set explicitly to true or false; it is a legal "
+            "audience declaration, not something the server should guess."
+        )
     if not str(category_id).isdigit():
         raise ToolInputError("category_id must be a numeric YouTube category ID")
 
@@ -301,7 +341,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         tags: list[str] | None = None,
         privacy_status: str | None = None,
         publish_at: str = "",
-        made_for_kids: bool = False,
+        made_for_kids: bool | None = None,
         category_id: str = "",
         license: str = "",
         embeddable: bool = True,
@@ -330,7 +370,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             tags: Optional list of tags (total max 500 characters).
             privacy_status: private (default), unlisted, or public.
             publish_at: Optional ISO 8601 time with timezone, e.g. 2026-12-20T19:00:00+07:00.
-            made_for_kids: COPPA audience declaration (default False).
+            made_for_kids: Required legal audience declaration. Pass True if the
+                video is made for kids, False otherwise. There is no default.
             category_id: Numeric category ID (default from settings, usually 22).
             license: youtube (standard) or creativeCommon.
             embeddable: Allow embedding (default True).
@@ -340,6 +381,11 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             notify_subscribers: Notify subscribers (default True).
             confirm_public: Required when privacy_status is public.
         """
+        if made_for_kids is None:
+            raise ToolInputError(
+                "made_for_kids must be set explicitly to true or false. It is a legal "
+                "audience declaration; decide it for this video before uploading."
+            )
         path = validate_video_path(file_path, ctx.settings)
         privacy = _validate_privacy(privacy_status or ctx.settings.default_privacy)
         if privacy == "public" and not confirm_public:
@@ -411,8 +457,10 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         list/string. Scheduling requires privacy_status="private".
 
         Note: YouTube's containsSyntheticMedia is write-only and is not returned
-        by videos.list. If this video has an altered/synthetic disclosure and you
-        change any status field, pass contains_synthetic_media=True to preserve it.
+        by videos.list. Whenever you change any status field, you must pass
+        contains_synthetic_media explicitly (True or False); otherwise the tool
+        refuses the update so an existing AI/synthetic-content disclosure cannot
+        be silently dropped.
         """
         video_id = (video_id or "").strip()
         if not video_id:
@@ -461,16 +509,19 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         if title is not None:
             if not title.strip():
                 raise ToolInputError("title cannot be empty")
-            if len(title) > 100:
-                raise ToolInputError("title exceeds 100 characters")
+            title_length = utf16_len(title)
+            if title_length > 100:
+                raise ToolInputError(
+                    f"title is {title_length} UTF-16 code units; YouTube allows at most 100"
+                )
             snippet["title"] = title.strip()
         if description is not None:
-            if len(description) > 5000:
+            if utf16_len(description) > 5000:
                 raise ToolInputError("description exceeds 5,000 characters")
             snippet["description"] = description
         if tags is not None:
             clean_tags = [str(tag).strip() for tag in tags if str(tag).strip()]
-            if clean_tags and sum(len(tag) for tag in clean_tags) + len(clean_tags) - 1 > 500:
+            if clean_tags and sum(utf16_len(tag) for tag in clean_tags) + len(clean_tags) - 1 > 500:
                 raise ToolInputError("tags exceed YouTube's 500-character limit")
             snippet["tags"] = clean_tags
         if category_id is not None:
@@ -490,6 +541,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
                 contains_synthetic_media,
             )
         )
+        validate_status_update(status_changes, contains_synthetic_media)
         status: dict[str, Any] = {}
         if status_changes:
             status = {
@@ -598,13 +650,26 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
     def youtube_set_thumbnail(video_id: str, image_path: str) -> str:
         """Set a custom thumbnail (JPG/PNG, max 2 MiB, 1280x720 recommended).
 
-        The channel must be verified for custom thumbnails. Changes can take a
-        few minutes to appear on YouTube.
+        The video must finish processing first; for Shorts, YouTube may silently
+        ignore a thumbnail set before processing succeeds. The tool refuses while
+        processing is still in progress. The channel must be verified for custom
+        thumbnails, and changes can take a few minutes to appear.
         """
         video_id = (video_id or "").strip()
         if not video_id:
             raise ToolInputError("video_id is required")
         path = validate_thumbnail_path(image_path, ctx.settings)
+        video_response = ctx.api.execute(
+            "videos.list",
+            ctx.api.youtube().videos().list(part="processingDetails,status", id=video_id),
+            detail=video_id,
+        )
+        items = video_response.get("items") or []
+        if not items:
+            raise YouTubeStudioError(f"no video found with ID {video_id!r}")
+        blocking = thumbnail_readiness(items[0])
+        if blocking:
+            raise YouTubeStudioError(blocking)
         media = MediaFileUpload(
             str(path), mimetype="image/jpeg" if path.suffix.lower() != ".png" else "image/png"
         )

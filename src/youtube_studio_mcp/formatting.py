@@ -61,6 +61,17 @@ def truncate(text: str | None, limit: int = 500) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
+def utf16_len(text: str | None) -> int:
+    """Length in UTF-16 code units, which is how YouTube counts title limits.
+
+    Python's ``len()`` counts code points, so an emoji counts as one character
+    locally but as two UTF-16 code units on YouTube.
+    """
+    if not text:
+        return 0
+    return len(str(text).encode("utf-16-le")) // 2
+
+
 def format_date(value: str | None) -> str:
     if not value:
         return "-"

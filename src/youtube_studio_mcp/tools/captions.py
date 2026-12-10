@@ -123,7 +123,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             f"Source: {path}"
         )
 
-    @mcp.tool(annotations=READ_TOOL)
+    @mcp.tool(annotations=WRITE_TOOL)
     @guarded
     def youtube_download_caption(
         video_id: str,
@@ -131,6 +131,9 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         output_format: str = "srt",
     ) -> str:
         """Download a caption track into the server's local exports directory.
+
+        This writes a new file under the server's state directory, so it is
+        annotated as a write tool even though it makes no YouTube write call.
 
         Args:
             video_id: Video that owns the caption.

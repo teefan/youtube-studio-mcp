@@ -27,6 +27,19 @@ logger = logging.getLogger(__name__)
 VIDEO_PARTS = "snippet,statistics,status,contentDetails"
 MAX_BATCH = 50
 
+# googleapiclient retries 5xx responses even for POST inserts. Retrying a
+# non-idempotent insert can create duplicate comments, playlists, or caption
+# tracks, so those calls are sent with retries disabled by default.
+NON_IDEMPOTENT_METHODS = {
+    "captions.insert",
+    "comments.insert",
+    "commentThreads.insert",
+    "playlistImages.insert",
+    "playlistItems.insert",
+    "playlists.insert",
+    "videos.insert",
+}
+
 
 class ApiClient:
     """Lazily builds authenticated services on first use."""
@@ -120,10 +133,10 @@ class ApiClient:
         bucket = bucket or quota_bucket(method_name)
         units = quota_units(method_name) if units is None else units
         self.ledger.record(bucket, method_name, units, detail)
+        if retries is None:
+            retries = 0 if method_name in NON_IDEMPOTENT_METHODS else self.settings.http_retries
         try:
-            return request.execute(
-                num_retries=self.settings.http_retries if retries is None else retries
-            )
+            return request.execute(num_retries=retries)
         except HttpError as exc:
             raise YouTubeStudioError(explain_http_error(exc)) from exc
 

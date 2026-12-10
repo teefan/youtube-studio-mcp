@@ -45,3 +45,28 @@ def test_token_removal_invalidates_cached_clients(settings: Settings) -> None:
 
     assert client._youtube is None
     assert client._token_signature is None
+
+
+class _FakeRequest:
+    def __init__(self) -> None:
+        self.num_retries: int | None = None
+
+    def execute(self, num_retries: int) -> dict:
+        self.num_retries = num_retries
+        return {}
+
+
+def test_non_idempotent_inserts_disable_retries(settings: Settings) -> None:
+    client = ApiClient(settings, QuotaLedger(settings.quota_db_path))
+
+    insert = _FakeRequest()
+    client.execute("comments.insert", insert)
+    assert insert.num_retries == 0
+
+    read = _FakeRequest()
+    client.execute("videos.list", read)
+    assert read.num_retries == settings.http_retries
+
+    forced = _FakeRequest()
+    client.execute("comments.insert", forced, retries=2)
+    assert forced.num_retries == 2

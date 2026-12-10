@@ -212,19 +212,22 @@ it behind an authenticated reverse proxy.
 | `youtube_get_video` | R | Full snippet, statistics, status, thumbnails, localizations |
 | `youtube_search_channel` | R | Search your channel's videos (uses the scarce search bucket) |
 | `youtube_probe_media` | R | ffprobe facts + Shorts hint before uploading |
-| `youtube_upload_video` | W | Resumable upload; videos and Shorts; private by default; scheduling |
+| `youtube_upload_video` | W | Resumable upload; videos and Shorts; private by default; scheduling; requires explicit `made_for_kids` |
 | `youtube_update_video` | W | Patch metadata without clearing untouched fields |
-| `youtube_set_thumbnail` | W | Set a custom thumbnail (JPG/PNG, ≤2 MiB) |
+| `youtube_set_thumbnail` | W | Set a custom thumbnail (JPG/PNG, ≤2 MiB); refuses while the video is processing |
 | `youtube_delete_video` | D | Permanent deletion, preview unless `confirm=True` |
 
 ### Comments
 
 | Tool | | What it does |
 | --- | --- | --- |
-| `youtube_list_comments` | R | Channel-wide or per-video threads, with replies |
+| `youtube_list_comments` | R | Channel-wide or per-video threads, with replies; filters by `published` or `heldForReview` only |
 | `youtube_reply_to_comment` | W | Reply as the channel |
 | `youtube_moderate_comments` | D | `published`, `heldForReview`, `rejected`; rejection is irreversible and needs `confirm=True` |
 | `youtube_delete_comment` | D | Permanent deletion, preview unless `confirm=True` |
+
+YouTube cannot list rejected comments through `commentThreads.list`; use Studio
+for those. `likelySpam` is deprecated and returns an empty list.
 
 ### Playlists and captions
 
@@ -236,7 +239,7 @@ it behind an authenticated reverse proxy.
 | `youtube_remove_from_playlist` | W | Remove every occurrence of a video |
 | `youtube_list_captions` | R | Caption tracks and draft status |
 | `youtube_upload_caption` | W | Upload SRT/VTT/SBV for a language; bilingual = multiple tracks |
-| `youtube_download_caption` | R | Download a track into the local exports directory |
+| `youtube_download_caption` | W | Download a track into the local exports directory (writes a local file) |
 
 ### Diagnostics
 
@@ -249,6 +252,17 @@ it behind an authenticated reverse proxy.
 - **Private by default.** YouTube's `videos.insert` API defaults to `public` if
   `privacyStatus` is omitted. This server always sets it explicitly and defaults
   to `private`. Making a video public requires `confirm_public=True`.
+- **Explicit audience declaration.** `made_for_kids` is required for uploads;
+  the server refuses to guess a legal COPPA declaration. Pass `True` or `False`
+  deliberately for every video.
+- **AI/synthetic disclosure protection.** Set `contains_synthetic_media=True`
+  when narration uses a cloned or synthetic voice. Because YouTube does not
+  return this write-only field,
+  `youtube_update_video` requires it explicitly whenever status fields change,
+  so an existing disclosure is not silently dropped.
+- **Thumbnail processing gate.** If YouTube is still processing a video,
+  `youtube_set_thumbnail` refuses and asks you to wait. This matters most for
+  Shorts, where an early thumbnail can be silently ignored.
 - **Two-step irreversible actions.** `youtube_delete_video`,
   `youtube_delete_comment`, and a rejected comment moderation return an error or
   preview unless called with `confirm=True`. API deletion is permanent, and a
