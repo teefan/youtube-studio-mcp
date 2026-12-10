@@ -23,9 +23,10 @@ Early `0.1.0` scaffold, already usable end-to-end over MCP stdio:
 
 - OAuth desktop flow with mode-600 token storage
 - multi-account aliases, one MCP server per channel
-- 25 MCP tools with read/write/destructive annotations
+- 32 MCP tools with read/write/destructive annotations
 - resumable uploads with a private-by-default safety rule
-- channel/video analytics, comments, playlists, captions
+- trilingual localizations and batch caption upload
+- channel/video analytics, comments, playlist series operations, captions
 - local quota ledger and `doctor` CLI
 
 As with any code that can publish or delete, review the tool list and start in
@@ -99,6 +100,10 @@ Scope profiles can be chosen per account:
 | `manage` | `youtube.force-ssl`, analytics read + monetary read   | full Studio-like control (default)        |
 
 To force a profile: `uv run ytstudio auth --account teefan --scopes read`.
+
+Comments, caption uploads, playlist edits, and video localizations require the
+`manage` profile (`youtube.force-ssl`); the `read` profile is for analytics and
+read-only video metadata.
 
 Headless/remote machine:
 
@@ -209,11 +214,12 @@ it behind an authenticated reverse proxy.
 | Tool | | What it does |
 | --- | --- | --- |
 | `youtube_list_videos` | R | Recent uploads via the uploads playlist (quota-cheap) |
-| `youtube_get_video` | R | Full snippet, statistics, status, thumbnails, localizations |
+| `youtube_get_video` | R | Full snippet, statistics, status, thumbnails, localizations, processing/failure details |
 | `youtube_search_channel` | R | Search your channel's videos (uses the scarce search bucket) |
 | `youtube_probe_media` | R | ffprobe facts + Shorts hint before uploading |
-| `youtube_upload_video` | W | Resumable upload; videos and Shorts; private by default; scheduling; requires explicit `made_for_kids` |
-| `youtube_update_video` | W | Patch metadata without clearing untouched fields |
+| `youtube_upload_video` | W | Resumable upload; videos and Shorts; private by default; scheduling; trilingual localizations; requires explicit `made_for_kids` |
+| `youtube_update_video` | W | Patch metadata without clearing untouched fields; set default/audio language |
+| `youtube_set_localizations` | W | Add/merge translated titles and descriptions without dropping other languages |
 | `youtube_set_thumbnail` | W | Set a custom thumbnail (JPG/PNG, ≤2 MiB); refuses while the video is processing |
 | `youtube_delete_video` | D | Permanent deletion, preview unless `confirm=True` |
 
@@ -222,6 +228,7 @@ it behind an authenticated reverse proxy.
 | Tool | | What it does |
 | --- | --- | --- |
 | `youtube_list_comments` | R | Channel-wide or per-video threads, with replies; filters by `published` or `heldForReview` only |
+| `youtube_post_comment` | W | Post a top-level comment (for a pinned question; pinning is manual) |
 | `youtube_reply_to_comment` | W | Reply as the channel |
 | `youtube_moderate_comments` | D | `published`, `heldForReview`, `rejected`; rejection is irreversible and needs `confirm=True` |
 | `youtube_delete_comment` | D | Permanent deletion, preview unless `confirm=True` |
@@ -234,11 +241,16 @@ for those. `likelySpam` is deprecated and returns an empty list.
 | Tool | | What it does |
 | --- | --- | --- |
 | `youtube_list_playlists` | R | Playlists with privacy and item counts |
+| `youtube_list_playlist_items` | R | Videos in playlist order, with positions and item IDs |
 | `youtube_create_playlist` | W | Create a private/unlisted/public playlist |
+| `youtube_update_playlist` | W | Update title/description/privacy without clearing other fields |
 | `youtube_add_to_playlist` | W | Add a video, optionally at a position, with a note |
+| `youtube_update_playlist_item` | W | Reorder an item or update its note while preserving the other |
 | `youtube_remove_from_playlist` | W | Remove every occurrence of a video |
+| `youtube_set_playlist_cover` | W | Set a square 1:1 custom playlist cover |
 | `youtube_list_captions` | R | Caption tracks and draft status |
-| `youtube_upload_caption` | W | Upload SRT/VTT/SBV for a language; bilingual = multiple tracks |
+| `youtube_upload_caption` | W | Upload SRT/VTT/SBV for one language |
+| `youtube_upload_captions` | W | Batch-upload .vi_VN/.en_US/.zh_TW tracks with automatic language mapping |
 | `youtube_download_caption` | W | Download a track into the local exports directory (writes a local file) |
 
 ### Diagnostics
@@ -257,9 +269,8 @@ for those. `likelySpam` is deprecated and returns an empty list.
   deliberately for every video.
 - **AI/synthetic disclosure protection.** Set `contains_synthetic_media=True`
   when narration uses a cloned or synthetic voice. Because YouTube does not
-  return this write-only field,
-  `youtube_update_video` requires it explicitly whenever status fields change,
-  so an existing disclosure is not silently dropped.
+  return this write-only field, `youtube_update_video` requires it explicitly
+  whenever status fields change, so the disclosure decision is always visible.
 - **Thumbnail processing gate.** If YouTube is still processing a video,
   `youtube_set_thumbnail` refuses and asks you to wait. This matters most for
   Shorts, where an early thumbnail can be silently ignored.
@@ -344,9 +355,10 @@ uv run ytstudio mcp --account ALIAS [--transport stdio|streamable-http] [--host 
 | Upload video/Shorts | ✅ `videos.insert` (Shorts are automatic for vertical/square ≤3 min) |
 | Schedule publish | ✅ `status.publishAt` |
 | Custom thumbnails | ✅ `thumbnails.set` (verified channel required) |
-| Captions/translations | ✅ `captions.*` |
-| Comments/moderation | ✅ Comments API (force-ssl scope) |
-| Playlists | ✅ Playlists API |
+| Captions/translations | ✅ `captions.*` (single or batch upload) |
+| Comments/moderation | ✅ Comments API (force-ssl scope; pinning is manual) |
+| Playlists | ✅ Playlists API (items, reorder, notes, square cover) |
+| Video localizations | ✅ `videos.update` / `localizations` (merge-safe) |
 | Channel banner/watermark | ⚠️ banner upload API exists; not wired yet |
 | Live streaming | ⚠️ Live Streaming API; roadmap |
 | Bulk daily reports | ⚠️ Reporting API; roadmap |
@@ -391,6 +403,7 @@ Layout:
 src/youtube_studio_mcp/
   auth.py            OAuth flow, token refresh, permissions
   config.py          env settings and scope profiles
+  languages.py       BCP-47 validation + caption filename inference
   media.py           ffprobe inspection and upload path validation
   quota.py           local quota ledger
   api/client.py      Data/Analytics clients, resumable upload, error mapping

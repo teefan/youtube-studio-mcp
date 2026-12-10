@@ -34,6 +34,7 @@ VIDEO_EXTENSIONS = {
     ".3gpp",
 }
 CAPTION_EXTENSIONS = {".srt", ".vtt", ".sbv"}
+CAPTION_MAX_BYTES = 20 * 1024 * 1024  # captions.insert ceiling
 THUMBNAIL_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024
 SHORTS_MAX_SECONDS = 180  # Current Shorts ceiling: 3 minutes.
@@ -237,8 +238,11 @@ def validate_caption_path(path: str, settings: Settings) -> Path:
             f"unsupported caption extension {file_path.suffix or '(none)'}; "
             f"use one of {', '.join(sorted(CAPTION_EXTENSIONS))}"
         )
-    if file_path.stat().st_size == 0:
+    size = file_path.stat().st_size
+    if size == 0:
         raise ToolInputError("caption file is empty")
+    if size > CAPTION_MAX_BYTES:
+        raise ToolInputError(f"caption file is {size / 1024**2:.1f} MiB; YouTube's limit is 20 MiB")
     return file_path
 
 

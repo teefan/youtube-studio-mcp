@@ -21,7 +21,10 @@ def test_quota_bucket_and_units() -> None:
     assert quota_units("videos.list") == 1
     assert quota_units("videos.update") == 50
     assert quota_units("comments.insert") == 50
+    assert quota_units("commentThreads.insert") == 50
     assert quota_units("captions.insert") == 50
+    assert quota_units("playlistImages.insert") == 50
+    assert quota_units("playlistImages.update") == 50
     assert quota_units("videos.insert") == 1
     assert quota_units("search.list") == 1
 

@@ -52,14 +52,14 @@ facade over those official APIs**.
 | Schedule a publish | Data `videos.update` / `videos.insert` (`publishAt`) | ✅ |
 | Edit metadata | Data `videos.update` | ✅ read-modify-write patch |
 | Custom thumbnail | Data `thumbnails.set` | ✅ |
-| Captions/subtitles | Data `captions.*` | ✅ list/upload/download |
-| Comments/replies/moderation | Data `commentThreads.*`, `comments.*` | ✅ |
-| Playlists | Data `playlists.*`, `playlistItems.*` | ✅ |
+| Captions/subtitles | Data `captions.*` | ✅ list/upload/batch/download |
+| Comments/replies/moderation | Data `commentThreads.*`, `comments.*` | ✅ list/post/reply/moderate/delete |
+| Playlists | Data `playlists.*`, `playlistItems.*`, `playlistImages.*` | ✅ list/update/create/add/reorder/notes/remove/cover |
+| Video localizations | Data `videos.update` / `localizations` | ✅ merge-safe titles/descriptions |
 | Quota visibility | Google does not expose it | ⚠️ local estimate |
 | Channel banner/watermark | Data `channelBanners.insert`, `watermarks.*` | ❌ phase 3 |
 | Live streaming | Live Streaming API | ❌ phase 2 |
 | Bulk daily reports | Reporting API | ❌ phase 2 |
-| Video localizations | Data `videos.update` / `localizations` | ❌ phase 2 |
 | A/B thumbnail tests | Studio-only | ❌ impossible officially |
 | Community posts | No public create API | ❌ impossible officially |
 | Monetization/ad settings | Studio-only | ❌ impossible officially |
@@ -80,10 +80,11 @@ MCP client (OpenCode / Claude / Cursor)
             │
             ├── tools/account.py      identity + auth status
             ├── tools/analytics.py    channel/video/custom reports
-            ├── tools/videos.py       list/get/upload/update/delete/thumb
-            ├── tools/comments.py     list/reply/moderate/delete
-            ├── tools/playlists.py    list/create/add/remove
-            ├── tools/captions.py     list/upload/download
+            ├── tools/videos.py       list/get/upload/update/delete/thumb,
+            │                         localizations
+            ├── tools/comments.py     list/post/reply/moderate/delete
+            ├── tools/playlists.py    list/update/create/add/reorder/cover
+            ├── tools/captions.py     list/upload/batch/download
             └── tools/diagnostics.py  local quota ledger
             │
             ▼
@@ -91,6 +92,7 @@ MCP client (OpenCode / Claude / Cursor)
             │
             ├── auth.py               OAuth refresh, token persistence
             ├── api/client.py         googleapiclient services + retries
+            ├── languages.py          BCP-47 validation + filename mapping
             ├── media.py              ffprobe + path validation
             └── quota.py              SQLite call ledger
             │
@@ -136,7 +138,8 @@ confusing. Three profiles cover the real deployments:
 
 - `read` — analytics/reporting agents that must not be able to write.
 - `upload` — minimal upload automation (can upload and set thumbnails).
-- `manage` — full operator (default).
+- `manage` — full operator (default). Comments, caption uploads, playlist
+  edits, and localizations require this profile's `youtube.force-ssl` scope.
 
 `YTSTUDIO_READ_ONLY=1` is a second, local enforcement layer independent of the
 token's scopes. It refuses any API method whose quota cost is a write (50 units)
@@ -153,7 +156,7 @@ If the OAuth consent screen is in *Testing*, Google expires refresh tokens after
 
 ## 6. Tool surface and semantics
 
-v0.1 registers 25 tools. Design rules:
+v0.1 registers 32 tools. Design rules:
 
 - **One intent per tool.** `youtube_upload_video` handles both videos and
   Shorts because YouTube's API does the same; the file's duration/aspect decides
@@ -165,7 +168,8 @@ v0.1 registers 25 tools. Design rules:
   `confirm_public=True`, deletion requires `confirm=True`.
 - **Patch, don't replace.** `videos.update` is dangerous because omitted fields
   reset; `youtube_update_video` reads the current resource, preserves writable
-  fields, and only includes the `status` part when status changes.
+  fields, and only includes the `status` part when status changes. Playlist
+  updates and localization updates use the same read-merge-write pattern.
 - **Return text an LLM can use.** Markdown tables with IDs/URLs; descriptions
   truncated with an explicit marker; errors begin with `ERROR:` and include a
   hint.
@@ -182,7 +186,7 @@ instead of raw tracebacks.
   declaration. The server refuses uploads that do not state it.
 - `contains_synthetic_media` is accepted on upload. Because the API does not
   return it, `youtube_update_video` requires an explicit value whenever status
-  fields change; otherwise an existing AI/synthetic disclosure could be lost.
+  fields change; this makes the AI/synthetic disclosure decision visible.
 - `youtube_set_thumbnail` checks `processingDetails.processingStatus` first and
   refuses while processing, because YouTube may silently ignore an early
   thumbnail for a Short.
@@ -196,6 +200,12 @@ instead of raw tracebacks.
   and normalized to UTC.
 - Altered/synthetic content disclosure is supported via
   `contains_synthetic_media` (the API's write-only `status.containsSyntheticMedia`).
+- Localizations can be attached at upload (requires `default_language`) or
+  merged later with `youtube_set_localizations`. The update path reads existing
+  translations first and sends the complete map, because `videos.update` would
+  otherwise drop omitted languages.
+- Batch caption upload infers languages from `.vi_VN` / `.en_US` / `.zh_TW`
+  filename suffixes and maps Traditional Chinese to YouTube's `zh-Hant` code.
 
 ### Analytics semantics
 
@@ -300,8 +310,8 @@ Mitigations:
 
 - Private-by-default uploads; `confirm_public` gate.
 - Explicit `made_for_kids` declaration on every upload (no silent default).
-- Explicit `contains_synthetic_media` value on status-changing updates, so a
-  write-only AI/synthetic disclosure is not dropped.
+- Explicit `contains_synthetic_media` value on status-changing updates, so the
+  write-only AI/synthetic disclosure decision is always visible.
 - Thumbnail sets are refused while YouTube is still processing the video.
 - Preview + `confirm=True` for permanent deletion.
 - Destructive/read-only annotations for hosts that enforce them.
@@ -323,7 +333,8 @@ Residual risks:
 - Unit tests for pure logic: config env parsing, scope profiles, token file
   permissions, upload body construction, publish-at normalization, date-range
   resolution, analytics table formatting, quota mapping/ledger, media path
-  validation, Shorts heuristics, tool registry/annotations.
+  validation, Shorts heuristics, language/caption filename mapping, localization
+  merging, playlist patch builders, tool registry/annotations.
 - No live API calls in tests. `pytest` and `ruff` run in GitHub Actions
   (`.github/workflows/ci.yml`) and locally.
 - A manual smoke path:
@@ -331,9 +342,10 @@ Residual risks:
   2. MCP client → `youtube_account_summary`
   3. `youtube_channel_report`
   4. `youtube_probe_media` → `youtube_upload_video` (private)
-  5. `youtube_set_thumbnail`, `youtube_upload_caption`
+  5. `youtube_set_thumbnail`, `youtube_upload_captions`
   6. `youtube_update_video` (description only) → verify untouched status
-  7. `youtube_quota_usage`
+  7. `youtube_set_localizations` (en/zh-Hant) → verify other languages remain
+  8. `youtube_quota_usage`
 
 ## 13. Roadmap
 
@@ -342,15 +354,15 @@ Residual risks:
 - OAuth, token refresh, scope profiles, read-only mode
 - Multi-account aliases with per-account token files, quota ledgers, and exports
 - Channel/analytics reports, video list/get/upload/update/delete, thumbnail
-- Comments list/reply/moderate/delete
-- Playlists, captions, quota ledger
+- Comments list/post/reply/moderate/delete
+- Playlists with item ordering, notes, and cover images
+- Captions list/upload/batch/download, plus merge-safe video localizations
 - stdio + streamable HTTP, CLI, tests, docs
 
 ### Phase 2 — operational depth
 
 - YouTube Reporting API: schedule/download bulk channel and video reports
 - Live Streaming API: list/create broadcasts and streams
-- Video localizations (multi-language titles/descriptions)
 - Channel branding: banner and watermark
 - Bulk metadata updates from CSV with a dry-run preview
 - Upload queue with resume across restarts (persist upload session URIs)

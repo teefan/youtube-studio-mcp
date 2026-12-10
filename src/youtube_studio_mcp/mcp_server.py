@@ -47,7 +47,9 @@ YouTube APIs. Typical workflow:
 - Set `contains_synthetic_media=True` when narration uses a cloned or synthetic
   voice. On updates, pass it explicitly whenever you change status fields,
   because YouTube does not return it.
-- Finish uploads with `youtube_set_thumbnail` and `youtube_upload_caption`.
+- Finish uploads with `youtube_set_thumbnail` and `youtube_upload_captions`
+  (it maps .vi_VN/.en_US/.zh_TW filenames to YouTube language codes). Add
+  translated titles/descriptions with `youtube_set_localizations`.
   Wait until processing succeeds before setting a thumbnail on a Short.
 - Destructive tools require confirm=True and should only be used when the user
   explicitly asks; deletion through the API is permanent.

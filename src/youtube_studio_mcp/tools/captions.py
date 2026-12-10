@@ -13,8 +13,13 @@ from typing import Any
 from googleapiclient.http import MediaFileUpload
 from mcp.server.mcpserver import MCPServer
 
-from youtube_studio_mcp.errors import ToolInputError
+from youtube_studio_mcp.errors import ToolInputError, YouTubeStudioError
 from youtube_studio_mcp.formatting import table, truncate
+from youtube_studio_mcp.languages import (
+    infer_caption_language,
+    normalize_language_code,
+    validate_caption_name,
+)
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.media import validate_caption_path
 from youtube_studio_mcp.tools.common import READ_TOOL, WRITE_TOOL, guarded
@@ -34,6 +39,37 @@ def _unique_path(directory: Path, stem: str, extension: str) -> Path:
         candidate = directory / f"{stem}-{counter}.{extension}"
         counter += 1
     return candidate
+
+
+def _upload_caption_track(
+    api: Any,
+    video_id: str,
+    path: Path,
+    language: str,
+    name: str,
+    is_draft: bool,
+) -> dict[str, Any]:
+    snippet = {
+        "videoId": video_id,
+        "language": language,
+        "name": name,
+        "isDraft": bool(is_draft),
+    }
+    media = MediaFileUpload(str(path), mimetype="application/octet-stream", resumable=False)
+    return api.execute(
+        "captions.insert",
+        api.youtube()
+        .captions()
+        .insert(part="snippet", body={"snippet": snippet}, media_body=media),
+        detail=f"{video_id} {language}",
+    )
+
+
+def _language_override(path: Path, raw: str, overrides: dict[str, str]) -> str:
+    for key in (raw, str(path), path.name, path.stem):
+        if key in overrides:
+            return overrides[key]
+    return ""
 
 
 def register(mcp: MCPServer, ctx: AppContext) -> None:
@@ -68,8 +104,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         return (
             f"# Caption tracks for {video_id}\n"
             + table(["ID", "Language", "Name", "Kind", "Draft", "Status"], rows)
-            + "\n\nUpload with `youtube_upload_caption`, download with "
-            "`youtube_download_caption`."
+            + "\n\nUpload with `youtube_upload_caption` or `youtube_upload_captions`; "
+            "download with `youtube_download_caption`."
         )
 
     @mcp.tool(annotations=WRITE_TOOL)
@@ -90,38 +126,87 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             name: Track name shown in Studio (default: language code).
             is_draft: Keep the track as a draft instead of publishing it.
 
-        Uploading another track with the same language updates the existing
-        track; use distinct language codes for bilingual subtitles.
+        Use distinct language codes for bilingual or trilingual subtitles.
+        For several files at once, prefer `youtube_upload_captions`, which can
+        infer languages from .vi_VN.srt / .en_US.srt / .zh_TW.srt filenames.
         """
         video_id = (video_id or "").strip()
-        language = (language or "").strip()
         if not video_id:
             raise ToolInputError("video_id is required")
-        if not language:
-            raise ToolInputError("language is required (BCP-47, e.g. vi or en-US)")
+        language = normalize_language_code(language)
+        name = validate_caption_name(name, language)
         path = validate_caption_path(file_path, ctx.settings)
-        snippet: dict[str, Any] = {
-            "videoId": video_id,
-            "language": language,
-            "name": name.strip() or language,
-            "isDraft": bool(is_draft),
-        }
-        media = MediaFileUpload(str(path), mimetype="application/octet-stream", resumable=False)
-        response = ctx.api.execute(
-            "captions.insert",
-            ctx.api.youtube()
-            .captions()
-            .insert(part="snippet", body={"snippet": snippet}, media_body=media),
-            detail=f"{video_id} {language}",
-        )
+        response = _upload_caption_track(ctx.api, video_id, path, language, name, is_draft)
         result = response.get("snippet", {})
         return (
             f"Uploaded caption track `{response.get('id', '-')}` for {video_id}.\n"
             f"Language: {result.get('language', language)}\n"
-            f"Name: {result.get('name', snippet['name'])}\n"
+            f"Name: {result.get('name', name)}\n"
             f"Draft: {'yes' if result.get('isDraft', is_draft) else 'no'}\n"
             f"Source: {path}"
         )
+
+    @mcp.tool(annotations=WRITE_TOOL)
+    @guarded
+    def youtube_upload_captions(
+        video_id: str,
+        file_paths: list[str],
+        language_overrides: dict[str, str] | None = None,
+        is_draft: bool = False,
+    ) -> str:
+        """Upload several subtitle tracks in one call.
+
+        Languages are inferred from filenames:
+          <name>.vi_VN.srt -> vi
+          <name>.en_US.srt -> en
+          <name>.zh_TW.srt -> zh-Hant
+        Use `language_overrides` to map a path or basename to another code.
+
+        Args:
+            video_id: Video that owns the caption tracks.
+            file_paths: Local .srt, .vtt, or .sbv files.
+            language_overrides: Optional map of path/basename to BCP-47 code.
+            is_draft: Keep every uploaded track as a draft.
+
+        Each file is uploaded independently; the report shows which tracks
+        succeeded and which failed so a partial upload can be retried.
+        """
+        video_id = (video_id or "").strip()
+        if not video_id:
+            raise ToolInputError("video_id is required")
+        if not file_paths:
+            raise ToolInputError("file_paths must contain at least one caption file")
+        overrides = {str(key): str(value) for key, value in (language_overrides or {}).items()}
+
+        rows: list[list[str]] = []
+        succeeded = 0
+        for raw_path in file_paths:
+            try:
+                path = validate_caption_path(raw_path, ctx.settings)
+                override = _language_override(path, raw_path, overrides)
+                language = (
+                    normalize_language_code(override)
+                    if override
+                    else infer_caption_language(path.name)
+                )
+                name = validate_caption_name("", language)
+                response = _upload_caption_track(ctx.api, video_id, path, language, name, is_draft)
+                succeeded += 1
+                rows.append([path.name, language, f"ok ({response.get('id', '-')})"])
+            except (YouTubeStudioError, OSError) as exc:
+                rows.append([str(raw_path), "-", f"ERROR: {exc}"])
+
+        lines = [
+            f"# Caption upload ({succeeded}/{len(file_paths)} succeeded)",
+            table(["File", "Language", "Result"], rows),
+        ]
+        if succeeded == 0:
+            lines.insert(0, "ERROR: no caption tracks were uploaded.")
+        if succeeded < len(file_paths):
+            lines.append(
+                "Failed files were not uploaded; fix them and retry. Successful tracks were kept."
+            )
+        return "\n".join(lines)
 
     @mcp.tool(annotations=WRITE_TOOL)
     @guarded

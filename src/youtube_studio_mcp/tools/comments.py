@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from youtube_studio_mcp.errors import ToolInputError, YouTubeStudioError
-from youtube_studio_mcp.formatting import format_number, truncate
+from youtube_studio_mcp.formatting import format_number, truncate, utf16_len
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.tools.common import DESTRUCTIVE_TOOL, READ_TOOL, WRITE_TOOL, guarded
 
@@ -88,6 +88,17 @@ def validate_list_moderation(status: str) -> str:
             "rejected comments through this method, and likelySpam is deprecated."
         )
     return status
+
+
+def build_top_level_comment_body(channel_id: str, video_id: str, text: str) -> dict[str, Any]:
+    """Build a commentThreads.insert body for a new video comment."""
+    return {
+        "snippet": {
+            "channelId": channel_id,
+            "videoId": video_id,
+            "topLevelComment": {"snippet": {"textOriginal": text}},
+        }
+    }
 
 
 def set_comment_moderation(
@@ -194,6 +205,45 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
 
     @mcp.tool(annotations=WRITE_TOOL)
     @guarded
+    def youtube_post_comment(video_id: str, text: str) -> str:
+        """Post a new top-level comment on a video as the channel.
+
+        This is useful for a pinned question or a correction notice. YouTube's
+        public API cannot pin a comment; pin it manually in Studio afterwards.
+
+        Args:
+            video_id: Video to comment on.
+            text: Comment text (max 10,000 characters).
+        """
+        video_id = (video_id or "").strip()
+        text = (text or "").strip()
+        if not video_id:
+            raise ToolInputError("video_id is required")
+        if not text:
+            raise ToolInputError("text is required")
+        if utf16_len(text) > 10_000:
+            raise ToolInputError("comment text exceeds 10,000 characters")
+
+        body = build_top_level_comment_body(ctx.api.channel_id(), video_id, text)
+        response = ctx.api.execute(
+            "commentThreads.insert",
+            ctx.api.youtube().commentThreads().insert(part="snippet", body=body),
+            detail=video_id,
+        )
+        thread_snippet = response.get("snippet", {})
+        top = thread_snippet.get("topLevelComment", {})
+        comment_id = top.get("id", "-")
+        url = f"https://www.youtube.com/watch?v={video_id}&lc={comment_id}"
+        return (
+            f"Posted a top-level comment on {video_id}.\n"
+            f"Comment ID: `{comment_id}`\n"
+            f"Thread ID: `{response.get('id', '-')}`\n"
+            f"URL: {url}\n"
+            "Pin it manually in YouTube Studio; the API cannot pin comments."
+        )
+
+    @mcp.tool(annotations=WRITE_TOOL)
+    @guarded
     def youtube_reply_to_comment(comment_id: str, text: str) -> str:
         """Reply to a comment as the channel. Text is limited to 10,000 characters.
 
@@ -205,7 +255,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             raise ToolInputError("comment_id is required")
         if not text:
             raise ToolInputError("text is required")
-        if len(text) > 10_000:
+        if utf16_len(text) > 10_000:
             raise ToolInputError("comment text exceeds 10,000 characters")
 
         response = ctx.api.execute(

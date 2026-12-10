@@ -18,6 +18,7 @@ from youtube_studio_mcp.formatting import (
     utf16_len,
     video_url,
 )
+from youtube_studio_mcp.languages import normalize_language_code
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.media import (
     describe_media,
@@ -58,9 +59,70 @@ def validate_status_update(status_changes: bool, contains_synthetic_media: bool 
     if status_changes and contains_synthetic_media is None:
         raise ToolInputError(
             "contains_synthetic_media cannot be read back from YouTube. Pass it "
-            "explicitly as True or False whenever you change status fields, so an "
-            "existing AI/synthetic-content disclosure is not lost."
+            "explicitly as True or False whenever you change status fields, so the "
+            "AI/synthetic-content disclosure is a deliberate choice rather than an "
+            "invisible default."
         )
+
+
+def normalize_localizations(
+    localizations: dict[str, dict[str, str]] | None,
+) -> dict[str, dict[str, str]]:
+    """Validate localized titles/descriptions for videos.update/insert."""
+    if not localizations:
+        return {}
+    normalized: dict[str, dict[str, str]] = {}
+    for raw_language, fields in localizations.items():
+        language = normalize_language_code(str(raw_language))
+        if language in normalized:
+            raise ToolInputError(f"duplicate localization for language {language!r}")
+        if not isinstance(fields, dict):
+            raise ToolInputError(f"localization {language!r} must be an object")
+        unknown = set(fields) - {"title", "description"}
+        if unknown:
+            raise ToolInputError(
+                f"localization {language!r} has unsupported fields: "
+                + ", ".join(sorted(str(key) for key in unknown))
+            )
+        entry: dict[str, str] = {}
+        if "title" in fields:
+            title = str(fields["title"])
+            if not title.strip():
+                raise ToolInputError(f"localized title for {language!r} cannot be empty")
+            title_length = utf16_len(title)
+            if title_length > 100:
+                raise ToolInputError(
+                    f"localized title for {language!r} is {title_length} UTF-16 code "
+                    "units; YouTube allows at most 100"
+                )
+            entry["title"] = title
+        if "description" in fields:
+            description = str(fields["description"])
+            if utf16_len(description) > 5000:
+                raise ToolInputError(
+                    f"localized description for {language!r} exceeds YouTube's "
+                    "5,000-character limit"
+                )
+            entry["description"] = description
+        if not entry:
+            raise ToolInputError(f"localization {language!r} needs a title or a description")
+        normalized[language] = entry
+    return normalized
+
+
+def merge_localizations(
+    current: dict[str, dict[str, str]] | None,
+    updates: dict[str, dict[str, str]],
+) -> dict[str, dict[str, str]]:
+    """Merge updates into existing localizations without dropping languages."""
+    merged = {
+        str(language): dict(fields)
+        for language, fields in (current or {}).items()
+        if isinstance(fields, dict)
+    }
+    for language, fields in updates.items():
+        merged.setdefault(language, {}).update(fields)
+    return merged
 
 
 def thumbnail_readiness(video: dict) -> str | None:
@@ -97,6 +159,7 @@ def build_upload_body(
     public_stats_viewable: bool,
     default_language: str | None,
     default_audio_language: str | None,
+    localizations: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     title = (title or "").strip()
     if not title:
@@ -138,9 +201,15 @@ def build_upload_body(
     if clean_tags:
         snippet["tags"] = clean_tags
     if default_language:
-        snippet["defaultLanguage"] = default_language
+        snippet["defaultLanguage"] = normalize_language_code(default_language)
     if default_audio_language:
-        snippet["defaultAudioLanguage"] = default_audio_language
+        snippet["defaultAudioLanguage"] = normalize_language_code(default_audio_language)
+    clean_localizations = normalize_localizations(localizations)
+    if clean_localizations and not default_language:
+        raise ToolInputError(
+            "default_language is required when localizations are provided; YouTube "
+            "needs the primary language before it can attach translations"
+        )
 
     status: dict[str, Any] = {
         "privacyStatus": privacy,
@@ -155,7 +224,10 @@ def build_upload_body(
     if contains_synthetic_media is not None:
         status["containsSyntheticMedia"] = bool(contains_synthetic_media)
 
-    return {"snippet": snippet, "status": status}
+    body: dict[str, Any] = {"snippet": snippet, "status": status}
+    if clean_localizations:
+        body["localizations"] = clean_localizations
+    return body
 
 
 def _video_title(video: dict) -> str:
@@ -183,6 +255,15 @@ def _summary(video: dict, *, description_limit: int = 4000) -> str:
         f"Category: {snippet.get('categoryId', '-')} | "
         f"Made for kids: {status.get('madeForKids', status.get('selfDeclaredMadeForKids', '-'))}",
     ]
+    processing = video.get("processingDetails") or {}
+    if processing.get("processingStatus"):
+        lines.append(f"Processing: {processing['processingStatus']}")
+    if processing.get("processingFailureReason"):
+        lines.append(f"Processing failure: {processing['processingFailureReason']}")
+    if status.get("failureReason"):
+        lines.append(f"Upload failure: {status['failureReason']}")
+    if status.get("rejectionReason"):
+        lines.append(f"Rejection reason: {status['rejectionReason']}")
     if status.get("license"):
         lines.append(f"License: {status['license']}")
     if snippet.get("tags"):
@@ -264,7 +345,9 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             raise ToolInputError("video_id is required")
         response = ctx.api.execute(
             "videos.list",
-            ctx.api.youtube().videos().list(part=VIDEO_PARTS + ",localizations", id=video_id),
+            ctx.api.youtube()
+            .videos()
+            .list(part=VIDEO_PARTS + ",localizations,processingDetails", id=video_id),
             detail=video_id,
         )
         items = response.get("items") or []
@@ -348,6 +431,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         public_stats_viewable: bool = True,
         contains_synthetic_media: bool | None = None,
         default_language: str = "",
+        default_audio_language: str = "",
+        localizations: dict[str, dict[str, str]] | None = None,
         notify_subscribers: bool = True,
         confirm_public: bool = False,
     ) -> str:
@@ -377,7 +462,12 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             embeddable: Allow embedding (default True).
             public_stats_viewable: Show extended public stats (default True).
             contains_synthetic_media: Disclose realistic altered/synthetic content.
-            default_language: BCP-47 language code, e.g. vi.
+            default_language: BCP-47 language code, e.g. vi. Required when
+                localizations are provided.
+            default_audio_language: BCP-47 code for the original audio language.
+            localizations: Optional map of language code to {"title": ...,
+                "description": ...} for translated metadata, e.g.
+                {"en": {"title": "...", "description": "..."}}.
             notify_subscribers: Notify subscribers (default True).
             confirm_public: Required when privacy_status is public.
         """
@@ -406,7 +496,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             embeddable=embeddable,
             public_stats_viewable=public_stats_viewable,
             default_language=default_language or None,
-            default_audio_language=None,
+            default_audio_language=default_audio_language or None,
+            localizations=localizations,
         )
         info = probe_media(path)
         response = ctx.api.upload_video(body, info, notify_subscribers=notify_subscribers)
@@ -421,6 +512,10 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         ]
         if status.get("publishAt"):
             lines.append(f"Scheduled for: {status['publishAt']}")
+        if status.get("failureReason"):
+            lines.append(f"Upload failure: {status['failureReason']}")
+        if status.get("rejectionReason"):
+            lines.append(f"Rejection reason: {status['rejectionReason']}")
         lines.extend(["", describe_media(info)])
         if info.likely_short is True:
             lines.append(
@@ -440,6 +535,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         description: str | None = None,
         tags: list[str] | None = None,
         category_id: str | None = None,
+        default_language: str | None = None,
+        default_audio_language: str | None = None,
         privacy_status: str | None = None,
         publish_at: str | None = None,
         made_for_kids: bool | None = None,
@@ -456,11 +553,13 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         confirm_public=True. To clear tags or the description, pass an empty
         list/string. Scheduling requires privacy_status="private".
 
+        Use default_language to set the primary metadata language before adding
+        translations with `youtube_set_localizations`.
+
         Note: YouTube's containsSyntheticMedia is write-only and is not returned
         by videos.list. Whenever you change any status field, you must pass
         contains_synthetic_media explicitly (True or False); otherwise the tool
-        refuses the update so an existing AI/synthetic-content disclosure cannot
-        be silently dropped.
+        refuses the update so the disclosure decision is always visible.
         """
         video_id = (video_id or "").strip()
         if not video_id:
@@ -471,6 +570,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             "description": description,
             "tags": tags,
             "category_id": category_id,
+            "default_language": default_language,
+            "default_audio_language": default_audio_language,
             "privacy_status": privacy_status,
             "publish_at": publish_at,
             "made_for_kids": made_for_kids,
@@ -528,6 +629,10 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             if not str(category_id).isdigit():
                 raise ToolInputError("category_id must be numeric")
             snippet["categoryId"] = str(category_id)
+        if default_language is not None:
+            snippet["defaultLanguage"] = normalize_language_code(default_language)
+        if default_audio_language is not None:
+            snippet["defaultAudioLanguage"] = normalize_language_code(default_audio_language)
 
         status_changes = any(
             value is not None
@@ -609,6 +714,73 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         ]
         if response.get("status", {}).get("publishAt"):
             lines.append(f"Scheduled for: {response['status']['publishAt']}")
+        return "\n".join(lines)
+
+    @mcp.tool(annotations=WRITE_TOOL)
+    @guarded
+    def youtube_set_localizations(
+        video_id: str,
+        localizations: dict[str, dict[str, str]],
+    ) -> str:
+        """Add or update translated titles/descriptions for a video.
+
+        Keys are BCP-47 language codes such as "en", "vi", or "zh-Hant". Each
+        value may contain a "title", a "description", or both. This tool reads
+        the existing translations, merges the provided fields, and sends the
+        complete map so other languages are not dropped.
+
+        The video must already have a default language. Set it first with
+        `youtube_update_video(default_language=...)` if needed.
+
+        Args:
+            video_id: The YouTube video ID.
+            localizations: Map of language code to {"title": ..., "description": ...}.
+        """
+        video_id = (video_id or "").strip()
+        if not video_id:
+            raise ToolInputError("video_id is required")
+        updates = normalize_localizations(localizations)
+        if not updates:
+            raise ToolInputError("localizations must contain at least one language")
+
+        response = ctx.api.execute(
+            "videos.list",
+            ctx.api.youtube().videos().list(part="snippet,localizations", id=video_id),
+            detail=video_id,
+        )
+        items = response.get("items") or []
+        if not items:
+            raise YouTubeStudioError(f"no video found with ID {video_id!r}")
+        video = items[0]
+        default_language = str(video.get("snippet", {}).get("defaultLanguage") or "")
+        if not default_language:
+            raise ToolInputError(
+                "this video has no default language. Set it first with "
+                "youtube_update_video(default_language='vi') before adding localizations."
+            )
+
+        merged = merge_localizations(video.get("localizations"), updates)
+        updated = ctx.api.execute(
+            "videos.update",
+            ctx.api.youtube()
+            .videos()
+            .update(
+                part="localizations",
+                body={"id": video_id, "localizations": merged},
+            ),
+            detail=video_id,
+        )
+        result = updated.get("localizations") or merged
+        rows = [
+            [language, truncate(value.get("title", "(no localized title)"), 60)]
+            for language, value in sorted(result.items())
+        ]
+        lines = [
+            f"# Localizations updated for {video_id}",
+            f"Default language: {default_language}",
+            table(["Language", "Title"], rows),
+            "Other languages were preserved. Use `youtube_get_video` to verify.",
+        ]
         return "\n".join(lines)
 
     @mcp.tool(annotations=DESTRUCTIVE_TOOL)

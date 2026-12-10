@@ -8,6 +8,11 @@ import pytest
 
 from youtube_studio_mcp.config import Settings
 from youtube_studio_mcp.errors import ToolInputError
+from youtube_studio_mcp.languages import (
+    infer_caption_language,
+    normalize_language_code,
+    validate_caption_name,
+)
 from youtube_studio_mcp.mcp_server import build_server
 from youtube_studio_mcp.tools.analytics import (
     REPORT_TZ,
@@ -17,15 +22,23 @@ from youtube_studio_mcp.tools.analytics import (
 )
 from youtube_studio_mcp.tools.comments import (
     _format_thread,
+    build_top_level_comment_body,
     set_comment_moderation,
     validate_list_moderation,
     validate_moderation,
 )
 from youtube_studio_mcp.tools.common import guarded
+from youtube_studio_mcp.tools.playlists import (
+    build_playlist_item_update,
+    build_playlist_update,
+)
 from youtube_studio_mcp.tools.videos import (
     _normalize_publish_at,
+    _summary,
     _validate_privacy,
     build_upload_body,
+    merge_localizations,
+    normalize_localizations,
     thumbnail_readiness,
     validate_status_update,
 )
@@ -46,6 +59,7 @@ def _upload_body(**overrides):
         "public_stats_viewable": True,
         "default_language": None,
         "default_audio_language": None,
+        "localizations": None,
     }
     payload.update(overrides)
     return build_upload_body(**payload)
@@ -87,6 +101,87 @@ def test_build_upload_body_rejects_bad_input() -> None:
 def test_build_upload_body_requires_made_for_kids() -> None:
     with pytest.raises(ToolInputError, match="made_for_kids must be set explicitly"):
         _upload_body(made_for_kids=None)
+
+
+def test_build_upload_body_localizations() -> None:
+    body = _upload_body(
+        default_language="vi",
+        localizations={
+            "en": {"title": "Hello", "description": "English description"},
+            "zh-Hant": {"title": "你好"},
+        },
+    )
+    assert body["snippet"]["defaultLanguage"] == "vi"
+    assert body["localizations"]["en"]["title"] == "Hello"
+    assert body["localizations"]["zh-Hant"]["title"] == "你好"
+    assert "status" in body
+
+    with pytest.raises(ToolInputError, match="default_language is required"):
+        _upload_body(localizations={"en": {"title": "Hello"}})
+    with pytest.raises(ToolInputError, match="UTF-16"):
+        _upload_body(default_language="vi", localizations={"en": {"title": "😀" * 51}})
+    with pytest.raises(ToolInputError, match="unsupported fields"):
+        _upload_body(default_language="vi", localizations={"en": {"titel": "typo"}})
+
+
+def test_normalize_and_merge_localizations() -> None:
+    normalized = normalize_localizations(
+        {"zh_TW": {"title": "你好"}, "en": {"description": "English"}}
+    )
+    assert normalized == {
+        "zh-Hant": {"title": "你好"},
+        "en": {"description": "English"},
+    }
+
+    merged = merge_localizations(
+        {"en": {"title": "Old", "description": "Keep me"}},
+        {"en": {"title": "New"}, "vi": {"title": "Xin chào"}},
+    )
+    assert merged["en"] == {"title": "New", "description": "Keep me"}
+    assert merged["vi"] == {"title": "Xin chào"}
+
+
+def test_language_helpers() -> None:
+    assert normalize_language_code("vi") == "vi"
+    assert normalize_language_code("zh_TW") == "zh-Hant"
+    assert normalize_language_code("zh-tw") == "zh-Hant"
+    assert infer_caption_language("Episode_4K.vi_VN.srt") == "vi"
+    assert infer_caption_language("Episode_4K.en_US.srt") == "en"
+    assert infer_caption_language("Episode_4K.zh_TW.srt") == "zh-Hant"
+    assert infer_caption_language("Episode_4K.zh-Hant.srt") == "zh-Hant"
+    assert infer_caption_language("Episode_4K.ja_JP.srt") == "ja-JP"
+    with pytest.raises(ToolInputError, match="cannot infer"):
+        infer_caption_language("Episode_4K.srt")
+    with pytest.raises(ToolInputError, match="invalid language code"):
+        normalize_language_code("not a language")
+
+    assert validate_caption_name("", "vi") == "vi"
+    assert validate_caption_name("Tiếng Việt", "vi") == "Tiếng Việt"
+    with pytest.raises(ToolInputError, match="150"):
+        validate_caption_name("x" * 151, "vi")
+
+
+def test_summary_shows_processing_and_failure_reasons() -> None:
+    text = _summary(
+        {
+            "id": "vid",
+            "snippet": {"title": "Video"},
+            "status": {
+                "privacyStatus": "private",
+                "uploadStatus": "failed",
+                "failureReason": "codec",
+                "rejectionReason": "copyright",
+            },
+            "processingDetails": {
+                "processingStatus": "failed",
+                "processingFailureReason": "unsupported codec",
+            },
+        }
+    )
+    assert "Processing: failed" in text
+    assert "Processing failure: unsupported codec" in text
+    assert "Upload failure: codec" in text
+    assert "Rejection reason: copyright" in text
 
 
 def test_build_upload_body_counts_utf16_units() -> None:
@@ -247,6 +342,79 @@ def test_set_comment_moderation_uses_id_keyword() -> None:
     assert api.calls == [("comments.setModerationStatus", "request", "2 comments -> heldForReview")]
 
 
+def test_build_top_level_comment_body() -> None:
+    body = build_top_level_comment_body("UC123", "vid123", "Great video")
+    assert body == {
+        "snippet": {
+            "channelId": "UC123",
+            "videoId": "vid123",
+            "topLevelComment": {"snippet": {"textOriginal": "Great video"}},
+        }
+    }
+
+
+def test_build_playlist_update_preserves_fields() -> None:
+    playlist = {
+        "id": "PL1",
+        "snippet": {
+            "title": "Old title",
+            "description": "Old description",
+            "defaultLanguage": "vi",
+        },
+        "status": {"privacyStatus": "private"},
+        "localizations": {"en": {"title": "English"}},
+    }
+    part, body = build_playlist_update(playlist, title="New title", privacy_status="public")
+    assert part == "snippet,status,localizations"
+    assert body["snippet"] == {
+        "title": "New title",
+        "description": "Old description",
+        "defaultLanguage": "vi",
+    }
+    assert body["status"] == {"privacyStatus": "public"}
+    assert body["localizations"] == {"en": {"title": "English"}}
+
+    part, body = build_playlist_update(playlist, description="")
+    assert part == "snippet,localizations"
+    assert body["snippet"]["description"] == ""
+
+    with pytest.raises(ToolInputError, match="at least one field"):
+        build_playlist_update(playlist)
+    with pytest.raises(ToolInputError, match="at most 150"):
+        build_playlist_update(playlist, title="x" * 151)
+
+
+def test_build_playlist_item_update_preserves_position_and_note() -> None:
+    item = {
+        "id": "PLI1",
+        "snippet": {
+            "playlistId": "PL1",
+            "position": 3,
+            "resourceId": {"kind": "youtube#video", "videoId": "vid1"},
+        },
+        "contentDetails": {"note": "keep me"},
+    }
+    part, body = build_playlist_item_update(item, note="new note")
+    assert part == "snippet,contentDetails"
+    assert body["snippet"]["position"] == 3
+    assert body["snippet"]["resourceId"] == {
+        "kind": "youtube#video",
+        "videoId": "vid1",
+    }
+    assert body["contentDetails"]["note"] == "new note"
+
+    _, body = build_playlist_item_update(item, position=0)
+    assert body["snippet"]["position"] == 0
+    assert body["contentDetails"]["note"] == "keep me"
+
+    with pytest.raises(ToolInputError, match="provide position or note"):
+        build_playlist_item_update(item)
+    with pytest.raises(ToolInputError, match="zero or greater"):
+        build_playlist_item_update(item, position=-1)
+    with pytest.raises(ToolInputError, match="280"):
+        build_playlist_item_update(item, note="x" * 281)
+
+
 def test_format_thread_includes_ids_and_replies() -> None:
     thread = {
         "id": "thread-1",
@@ -296,17 +464,24 @@ EXPECTED_TOOLS = {
     "youtube_get_video",
     "youtube_list_captions",
     "youtube_list_comments",
+    "youtube_list_playlist_items",
     "youtube_list_playlists",
     "youtube_list_videos",
     "youtube_moderate_comments",
+    "youtube_post_comment",
     "youtube_probe_media",
     "youtube_quota_usage",
     "youtube_remove_from_playlist",
     "youtube_reply_to_comment",
     "youtube_search_channel",
+    "youtube_set_localizations",
+    "youtube_set_playlist_cover",
     "youtube_set_thumbnail",
     "youtube_upload_caption",
+    "youtube_upload_captions",
     "youtube_upload_video",
+    "youtube_update_playlist",
+    "youtube_update_playlist_item",
     "youtube_update_video",
     "youtube_video_report",
 }

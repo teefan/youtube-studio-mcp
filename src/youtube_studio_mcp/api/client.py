@@ -165,11 +165,14 @@ class ApiClient:
             chunksize=8 * 1024 * 1024,
             resumable=True,
         )
+        parts = "snippet,status"
+        if body.get("localizations"):
+            parts += ",localizations"
         request = (
             self.youtube()
             .videos()
             .insert(
-                part="snippet,status",
+                part=parts,
                 body=body,
                 media_body=media_body,
                 notifySubscribers=bool(notify_subscribers),

@@ -120,3 +120,9 @@ def test_validate_thumbnail_and_caption(settings: Settings, tmp_path) -> None:
     bad_caption = _make_file(tmp_path, "subs.txt", b"hi")
     with pytest.raises(ToolInputError, match="unsupported caption extension"):
         validate_caption_path(str(bad_caption), settings)
+
+    too_big_caption = tmp_path / "huge.srt"
+    with too_big_caption.open("wb") as handle:
+        handle.truncate(20 * 1024 * 1024 + 1)
+    with pytest.raises(ToolInputError, match="20 MiB"):
+        validate_caption_path(str(too_big_caption), settings)
