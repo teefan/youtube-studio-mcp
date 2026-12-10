@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import shutil
 import sys
@@ -42,9 +43,8 @@ def _settings_for(profile: str | None = None, account: str | None = None) -> Set
         settings = replace(settings, account=account)
     if profile:
         if profile not in SCOPE_PROFILES:
-            raise ConfigurationError(
-                f"unknown scope profile {profile!r}; choose one of {', '.join(sorted(SCOPE_PROFILES))}"
-            )
+            choices = ", ".join(sorted(SCOPE_PROFILES))
+            raise ConfigurationError(f"unknown scope profile {profile!r}; choose one of {choices}")
         settings = replace(settings, scopes_profile=profile)
     return settings
 
@@ -177,7 +177,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         except (NotAuthenticatedError, YouTubeStudioError) as exc:
             print(f"[fail] {exc}")
             ok = False
-        except Exception as exc:  # noqa: BLE001 - doctor must report, not crash
+        except Exception as exc:  # doctor must report, not crash
             print(f"[fail] unexpected error: {exc}")
             ok = False
 
@@ -204,9 +204,11 @@ def _account_aliases(settings: Settings) -> list[str | None]:
         aliases.append(None)
     accounts_dir = settings.accounts_dir
     if accounts_dir.is_dir():
-        for child in sorted(accounts_dir.iterdir()):
-            if child.is_dir() and (child / "token.json").exists():
-                aliases.append(child.name)
+        aliases.extend(
+            child.name
+            for child in sorted(accounts_dir.iterdir())
+            if child.is_dir() and (child / "token.json").exists()
+        )
     return aliases
 
 
@@ -285,15 +287,11 @@ def _adopt_legacy_token(settings: Settings, alias_raw: str) -> int:
         )
         return 1
     destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(destination.parent, 0o700)
-    except OSError:
-        pass
     os.replace(source, destination)
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(destination, 0o600)
-    except OSError:
-        pass
     print(f"Adopted legacy token as account {alias!r}.")
     print(f"Token: {destination}")
     print(
@@ -326,7 +324,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=0,
-        help="fixed loopback port for the OAuth callback (default: random; useful with SSH tunnels)",
+        help=(
+            "fixed loopback port for the OAuth callback (default: random; useful with SSH tunnels)"
+        ),
     )
 
     p_mcp = sub.add_parser("mcp", help="run the MCP server for one account")

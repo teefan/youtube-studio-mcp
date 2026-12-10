@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
+from youtube_studio_mcp.config import Settings
 from youtube_studio_mcp.errors import ToolInputError
 from youtube_studio_mcp.formatting import table, truncate, utf16_len
 from youtube_studio_mcp.languages import infer_caption_language, normalize_language_code
+from youtube_studio_mcp.limits import (
+    MAX_VIDEO_SECONDS,
+    VIDEO_DESCRIPTION_MAX_UTF16,
+    VIDEO_TAGS_MAX_UTF16,
+    VIDEO_TITLE_MAX_UTF16,
+)
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.media import (
     describe_media,
@@ -18,11 +27,10 @@ from youtube_studio_mcp.media import (
     validate_thumbnail_path,
     validate_video_path,
 )
-from youtube_studio_mcp.tools.common import READ_TOOL, guarded
-from youtube_studio_mcp.tools.videos import normalize_localizations
+from youtube_studio_mcp.tools.common import LOCAL_READ_TOOL, guarded
+from youtube_studio_mcp.tools.video_metadata import normalize_localizations
 
 CHAPTER_RE = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?=\s|$)", re.MULTILINE)
-MAX_VIDEO_SECONDS = 12 * 60 * 60
 
 
 def parse_chapter_seconds(description: str) -> list[int]:
@@ -50,7 +58,7 @@ def validate_chapters(description: str) -> tuple[list[str], list[str]]:
         errors.append("YouTube chapters require at least 3 timestamps.")
     if stamps[0] != 0:
         errors.append("The first chapter must start at 00:00.")
-    for previous, current in zip(stamps, stamps[1:], strict=False):
+    for previous, current in pairwise(stamps):
         if current <= previous:
             errors.append(
                 f"Chapter timestamps must strictly increase ({previous}s then {current}s)."
@@ -60,35 +68,66 @@ def validate_chapters(description: str) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
-def validate_metadata(
+def metadata_checks(
     title: str,
     description: str,
     tags: list[str] | None,
     alt_titles: list[str] | None,
-) -> list[str]:
-    """Validate YouTube title/description/tag limits in UTF-16 units."""
-    errors: list[str] = []
+) -> list[tuple[str, str, str]]:
+    """Build title/description/tag checks in YouTube's UTF-16 units."""
+    checks: list[tuple[str, str, str]] = []
+
     title = (title or "").strip()
     title_units = utf16_len(title)
     if not title:
-        errors.append("title is required")
-    elif title_units > 100:
-        errors.append(f"title is {title_units} UTF-16 units; limit is 100")
+        checks.append(("Title", "FAIL", "title is required"))
+    elif title_units > VIDEO_TITLE_MAX_UTF16:
+        checks.append(
+            (
+                "Title",
+                "FAIL",
+                f"{title_units}/{VIDEO_TITLE_MAX_UTF16} UTF-16 units",
+            )
+        )
+    else:
+        checks.append(
+            (
+                "Title",
+                "PASS",
+                f"{title_units}/{VIDEO_TITLE_MAX_UTF16} UTF-16 units",
+            )
+        )
+
     description_units = utf16_len(description or "")
-    if description_units > 5000:
-        errors.append(f"description is {description_units} UTF-16 units; limit is 5,000")
+    checks.append(
+        (
+            "Description",
+            "PASS" if description_units <= VIDEO_DESCRIPTION_MAX_UTF16 else "FAIL",
+            f"{description_units}/{VIDEO_DESCRIPTION_MAX_UTF16:,} UTF-16 units",
+        )
+    )
+
     clean_tags = [str(tag).strip() for tag in (tags or []) if str(tag).strip()]
-    if clean_tags:
-        tag_units = sum(utf16_len(tag) for tag in clean_tags) + len(clean_tags) - 1
-        if tag_units > 500:
-            errors.append(f"tags are {tag_units} UTF-16 units; limit is 500")
+    tag_units = sum(utf16_len(tag) for tag in clean_tags) + len(clean_tags) - 1 if clean_tags else 0
+    checks.append(
+        (
+            "Tags",
+            "PASS" if tag_units <= VIDEO_TAGS_MAX_UTF16 else "FAIL",
+            f"{tag_units}/{VIDEO_TAGS_MAX_UTF16} UTF-16 units",
+        )
+    )
+
     for index, alt in enumerate(alt_titles or [], 1):
-        alt = str(alt).strip()
-        if not alt:
-            errors.append(f"alt title {index} is empty")
-        elif utf16_len(alt) > 100:
-            errors.append(f"alt title {index} is {utf16_len(alt)} UTF-16 units; limit is 100")
-    return errors
+        alt_units = utf16_len(str(alt).strip())
+        status = "PASS" if 0 < alt_units <= VIDEO_TITLE_MAX_UTF16 else "FAIL"
+        checks.append(
+            (
+                f"Alt title {index}",
+                status,
+                f"{alt_units}/{VIDEO_TITLE_MAX_UTF16} UTF-16 units",
+            )
+        )
+    return checks
 
 
 def _aspect_ok(width: int, height: int) -> bool:
@@ -96,7 +135,7 @@ def _aspect_ok(width: int, height: int) -> bool:
     return abs(ratio - 16 / 9) <= 0.05 or abs(ratio - 9 / 16) <= 0.05
 
 
-def _thumbnail_check(path: str, settings) -> tuple[str, str]:
+def _thumbnail_check(path: str, settings: Settings) -> tuple[str, str]:
     try:
         file_path = validate_thumbnail_path(path, settings)
         info = probe_media(file_path)
@@ -111,19 +150,19 @@ def _thumbnail_check(path: str, settings) -> tuple[str, str]:
     return "PASS", f"{info.width}x{info.height}, {info.size_bytes / 1024:.0f} KiB"
 
 
-def _video_check(path: str, settings) -> str:
+def _video_check(path: str, settings: Settings) -> tuple[str, str]:
     try:
         file_path = validate_video_path(path, settings)
         info = probe_media(file_path)
     except (ToolInputError, OSError) as exc:
-        return f"FAIL: {exc}"
+        return "FAIL", str(exc)
     if info.duration_seconds is not None and info.duration_seconds > MAX_VIDEO_SECONDS:
-        return "FAIL: longer than YouTube's 12-hour limit"
-    return f"PASS: {describe_media(info)}"
+        return "FAIL", "longer than YouTube's 12-hour limit"
+    return "PASS", describe_media(info)
 
 
 def register(mcp: MCPServer, ctx: AppContext) -> None:
-    @mcp.tool(annotations=READ_TOOL)
+    @mcp.tool(annotations=LOCAL_READ_TOOL)
     @guarded
     def youtube_validate_publish_package(
         title: str,
@@ -154,39 +193,13 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             localizations: Optional translated titles/descriptions.
             default_language: Primary metadata language (required with localizations).
         """
-        checks: list[list[str]] = []
+        checks: list[tuple[str, str, str]] = []
 
         def add(check: str, status: str, detail: str) -> None:
-            checks.append([check, status, truncate(detail, 320)])
+            checks.append((check, status, truncate(detail, 320)))
 
-        title_units = utf16_len((title or "").strip())
-        add(
-            "Title",
-            "PASS" if 0 < title_units <= 100 else "FAIL",
-            f"{title_units}/100 UTF-16 units",
-        )
-        description_units = utf16_len(description or "")
-        add(
-            "Description",
-            "PASS" if description_units <= 5000 else "FAIL",
-            f"{description_units}/5,000 UTF-16 units",
-        )
-        clean_tags = [str(tag).strip() for tag in (tags or []) if str(tag).strip()]
-        tag_units = (
-            sum(utf16_len(tag) for tag in clean_tags) + len(clean_tags) - 1 if clean_tags else 0
-        )
-        add(
-            "Tags",
-            "PASS" if tag_units <= 500 else "FAIL",
-            f"{tag_units}/500 UTF-16 units",
-        )
-        for index, alt in enumerate(alt_titles or [], 1):
-            alt_units = utf16_len(str(alt).strip())
-            add(
-                f"Alt title {index}",
-                "PASS" if 0 < alt_units <= 100 else "FAIL",
-                f"{alt_units}/100 UTF-16 units",
-            )
+        for check, status, detail in metadata_checks(title, description, tags, alt_titles):
+            add(check, status, detail)
 
         chapter_errors, chapter_warnings = validate_chapters(description)
         for message in chapter_errors:
@@ -197,8 +210,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             add("Chapters", "PASS", f"{len(parse_chapter_seconds(description))} chapters")
 
         if video_path:
-            video_result = _video_check(video_path, ctx.settings)
-            status, _, detail = video_result.partition(": ")
+            status, detail = _video_check(video_path, ctx.settings)
             add("Video", status, detail)
         else:
             add("Video", "WARN", "no video_path supplied")
@@ -259,9 +271,9 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             else:
                 add("Default language", "PASS", default_language)
 
-        statuses = [row[1] for row in checks]
-        verdict = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else "PASS")
-        counts = {status: statuses.count(status) for status in ("PASS", "WARN", "FAIL")}
+        statuses = [status for _, status, _ in checks]
+        counts = Counter(statuses)
+        verdict = "FAIL" if counts["FAIL"] else ("WARN" if counts["WARN"] else "PASS")
         return (
             f"# Publish package validation — {verdict}\n"
             + table(["Check", "Status", "Detail"], checks)

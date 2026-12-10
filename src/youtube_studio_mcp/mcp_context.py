@@ -12,6 +12,8 @@ from youtube_studio_mcp.uploads import UploadJobManager
 
 @dataclass
 class AppContext:
+    """Shared runtime objects for MCP tools."""
+
     settings: Settings
     ledger: QuotaLedger
     api: ApiClient = field(init=False)

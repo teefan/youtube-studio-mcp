@@ -19,13 +19,13 @@ from googleapiclient.http import MediaFileUpload
 from youtube_studio_mcp.auth import load_credentials
 from youtube_studio_mcp.config import Settings
 from youtube_studio_mcp.errors import ConfigurationError, YouTubeStudioError, explain_http_error
+from youtube_studio_mcp.limits import MAX_VIDEO_BATCH
 from youtube_studio_mcp.media import MediaInfo
 from youtube_studio_mcp.quota import QuotaLedger, quota_bucket, quota_units
 
 logger = logging.getLogger(__name__)
 
 VIDEO_PARTS = "snippet,statistics,status,contentDetails"
-MAX_BATCH = 50
 
 # googleapiclient retries 5xx responses even for POST inserts. Retrying a
 # non-idempotent insert can create duplicate comments, playlists, or caption
@@ -99,7 +99,7 @@ class ApiClient:
             return service
         except YouTubeStudioError:
             raise
-        except Exception as exc:  # noqa: BLE001 - surface a readable setup failure
+        except Exception as exc:  # surface a readable setup failure
             raise ConfigurationError(
                 f"could not build the {service_name} {version} client: {exc}. "
                 "Check the OAuth client secrets and run `ytstudio auth`."
@@ -204,7 +204,7 @@ class ApiClient:
                 if progress_callback is not None:
                     try:
                         progress_callback(progress)
-                    except Exception:  # noqa: BLE001 - progress must not break the upload
+                    except Exception:  # progress must not break the upload
                         logger.exception("upload progress callback failed")
                 if progress >= last_progress + 10 or progress == 100:
                     logger.info("upload progress: %s%%", progress)
@@ -258,15 +258,19 @@ class ApiClient:
     def fetch_videos(self, video_ids: Iterable[str]) -> list[dict]:
         ids = [str(video_id) for video_id in video_ids]
         results: list[dict] = []
-        for start in range(0, len(ids), MAX_BATCH):
-            batch = ids[start : start + MAX_BATCH]
+        for start in range(0, len(ids), MAX_VIDEO_BATCH):
+            batch = ids[start : start + MAX_VIDEO_BATCH]
             if not batch:
                 continue
             response = self.execute(
                 "videos.list",
                 self.youtube()
                 .videos()
-                .list(part=VIDEO_PARTS, id=",".join(batch), maxResults=MAX_BATCH),
+                .list(
+                    part=VIDEO_PARTS,
+                    id=",".join(batch),
+                    maxResults=MAX_VIDEO_BATCH,
+                ),
                 detail=f"{len(batch)} ids",
             )
             results.extend(response.get("items") or [])

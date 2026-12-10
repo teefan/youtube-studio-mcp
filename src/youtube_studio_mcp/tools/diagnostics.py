@@ -6,11 +6,11 @@ from mcp.server.mcpserver import MCPServer
 
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.quota import format_usage_report
-from youtube_studio_mcp.tools.common import READ_TOOL, guarded
+from youtube_studio_mcp.tools.common import LOCAL_READ_TOOL, guarded
 
 
 def register(mcp: MCPServer, ctx: AppContext) -> None:
-    @mcp.tool(annotations=READ_TOOL)
+    @mcp.tool(annotations=LOCAL_READ_TOOL)
     @guarded
     def youtube_quota_usage() -> str:
         """Show locally recorded API usage for today (Pacific Time).

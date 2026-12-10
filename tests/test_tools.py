@@ -24,8 +24,8 @@ from youtube_studio_mcp.tools.analytics import (
 )
 from youtube_studio_mcp.tools.comments import (
     _format_thread,
+    _set_comment_moderation,
     build_top_level_comment_body,
-    set_comment_moderation,
     validate_list_moderation,
     validate_moderation,
 )
@@ -35,14 +35,15 @@ from youtube_studio_mcp.tools.playlists import (
     build_playlist_update,
 )
 from youtube_studio_mcp.tools.validation import (
+    metadata_checks,
     parse_chapter_seconds,
     validate_chapters,
-    validate_metadata,
 )
-from youtube_studio_mcp.tools.videos import (
+from youtube_studio_mcp.tools.video_metadata import (
+    _build_snippet_patch,
+    _build_status_patch,
     _normalize_publish_at,
     _normalize_recording_date,
-    _summary,
     _validate_privacy,
     build_upload_body,
     merge_localizations,
@@ -50,6 +51,7 @@ from youtube_studio_mcp.tools.videos import (
     thumbnail_readiness,
     validate_status_update,
 )
+from youtube_studio_mcp.tools.videos import _summary
 
 
 def _upload_body(**overrides):
@@ -72,6 +74,9 @@ def _upload_body(**overrides):
     }
     payload.update(overrides)
     return build_upload_body(**payload)
+
+
+# --------------------------------------------------------- video metadata
 
 
 def test_build_upload_body_safe_defaults() -> None:
@@ -226,6 +231,53 @@ def test_build_upload_body_recording_date() -> None:
         _upload_body(recording_date="not-a-date")
 
 
+def test_build_snippet_patch_preserves_untouched_fields() -> None:
+    current = {
+        "title": "Old",
+        "description": "Keep me",
+        "tags": ["a"],
+        "categoryId": "22",
+        "defaultLanguage": "vi",
+    }
+    patch = _build_snippet_patch(current, title="New title")
+    assert patch["title"] == "New title"
+    assert patch["description"] == "Keep me"
+    assert patch["tags"] == ["a"]
+    assert patch["categoryId"] == "22"
+    assert patch["defaultLanguage"] == "vi"
+
+
+def test_build_status_patch_preserves_untouched_fields() -> None:
+    current = {
+        "privacyStatus": "private",
+        "selfDeclaredMadeForKids": False,
+        "license": "youtube",
+        "embeddable": True,
+        "publicStatsViewable": True,
+    }
+    changed, patch = _build_status_patch(current)
+    assert changed is False
+    assert patch == {}
+
+    changed, patch = _build_status_patch(
+        current,
+        privacy_status="public",
+        contains_synthetic_media=False,
+        confirm_public=True,
+    )
+    assert changed is True
+    assert patch["privacyStatus"] == "public"
+    assert patch["embeddable"] is True
+    assert patch["containsSyntheticMedia"] is False
+
+    with pytest.raises(ToolInputError, match="confirm_public"):
+        _build_status_patch(
+            current,
+            privacy_status="public",
+            contains_synthetic_media=False,
+        )
+
+
 def test_chapter_validation() -> None:
     description = "00:00 Intro\n00:15 First chapter\n00:30 Second chapter"
     assert parse_chapter_seconds(description) == [0, 15, 30]
@@ -248,12 +300,21 @@ def test_chapter_validation() -> None:
     assert any("strictly increase" in error for error in errors)
 
 
-def test_validate_metadata_limits() -> None:
-    assert validate_metadata("Title", "Description", ["tag"], ["Alt"]) == []
-    assert any("UTF-16" in error for error in validate_metadata("😀" * 51, "", None, None))
-    assert any("5,000" in error for error in validate_metadata("Title", "😀" * 2501, None, None))
-    assert any("500" in error for error in validate_metadata("Title", "", ["x" * 501], None))
-    assert any("alt title" in error for error in validate_metadata("Title", "", None, ["😀" * 51]))
+def test_metadata_checks() -> None:
+    checks = metadata_checks("Title", "Description", ["tag"], ["Alt"])
+    assert all(status == "PASS" for _, status, _ in checks)
+
+    checks = metadata_checks("😀" * 51, "", None, None)
+    assert any("UTF-16" in detail for _, status, detail in checks if status == "FAIL")
+
+    checks = metadata_checks("Title", "😀" * 2501, None, None)
+    assert any("5,000" in detail for _, status, detail in checks if status == "FAIL")
+
+    checks = metadata_checks("Title", "", ["x" * 501], None)
+    assert any("500" in detail for _, status, detail in checks if status == "FAIL")
+
+    checks = metadata_checks("Title", "", None, ["😀" * 51])
+    assert any("Alt title" in check for check, status, _ in checks if status == "FAIL")
 
 
 def test_thumbnail_readiness() -> None:
@@ -277,6 +338,9 @@ def test_normalize_publish_at_requires_timezone() -> None:
         _normalize_publish_at("2026-12-20T19:00:00")
     with pytest.raises(ToolInputError, match="ISO 8601"):
         _normalize_publish_at("bad")
+
+
+# --------------------------------------------------------------- analytics
 
 
 def test_resolve_period_defaults_and_explicit() -> None:
@@ -342,6 +406,9 @@ def test_format_report_and_totals() -> None:
     assert "views: 1,234" in totals
 
 
+# ---------------------------------------------------------- error boundary
+
+
 def test_guarded_turns_expected_errors_into_text() -> None:
     @guarded
     def explode() -> str:
@@ -361,6 +428,9 @@ def test_guarded_turns_local_and_unexpected_errors_into_text() -> None:
 
     assert bad_input() == "ERROR: invalid input: not an integer"
     assert boom() == "ERROR: unexpected RuntimeError; see the server logs."
+
+
+# ---------------------------------------------------------------- comments
 
 
 def test_validate_moderation() -> None:
@@ -415,9 +485,9 @@ class _FakeApi:
         return {}
 
 
-def test_set_comment_moderation_uses_id_keyword() -> None:
+def test_comment_moderation_uses_id_keyword() -> None:
     api = _FakeApi()
-    set_comment_moderation(api, ["a", "b"], "heldForReview")
+    _set_comment_moderation(api, ["a", "b"], "heldForReview")
     assert api.comments.kwargs == {
         "id": ["a", "b"],
         "moderationStatus": "heldForReview",
@@ -435,6 +505,9 @@ def test_build_top_level_comment_body() -> None:
             "topLevelComment": {"snippet": {"textOriginal": "Great video"}},
         }
     }
+
+
+# --------------------------------------------------------------- playlists
 
 
 def test_build_playlist_update_preserves_fields() -> None:
@@ -535,6 +608,9 @@ def test_format_thread_includes_ids_and_replies() -> None:
     assert "Bob" in rendered
 
 
+# ---------------------------------------------------------------- registry
+
+
 EXPECTED_TOOLS = {
     "youtube_account_summary",
     "youtube_add_to_playlist",
@@ -584,4 +660,14 @@ def test_build_server_registers_expected_tools(settings: Settings) -> None:
     assert tools["youtube_delete_video"].annotations.destructive_hint is True
     assert tools["youtube_moderate_comments"].annotations.destructive_hint is True
     assert tools["youtube_list_videos"].annotations.read_only_hint is True
+    assert "made_for_kids" in tools["youtube_upload_video"].input_schema["required"]
+    assert "background" in tools["youtube_upload_video"].input_schema["properties"]
+    assert "limit" in tools["youtube_list_comments"].input_schema["properties"]
+    assert "max_results" not in tools["youtube_list_comments"].input_schema["properties"]
+    assert "limit" in tools["youtube_analytics_query"].input_schema["properties"]
+    assert tools["youtube_upload_status"].annotations.read_only_hint is True
+    assert tools["youtube_validate_publish_package"].annotations.read_only_hint is True
+    assert tools["youtube_upload_status"].annotations.open_world_hint is False
+    assert tools["youtube_validate_publish_package"].annotations.open_world_hint is False
+    assert tools["youtube_list_videos"].annotations.open_world_hint is True
     assert tools["youtube_download_caption"].annotations.read_only_hint is False

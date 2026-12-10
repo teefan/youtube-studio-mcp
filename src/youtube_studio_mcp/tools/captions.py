@@ -6,6 +6,7 @@ SRT/VTT files with the appropriate BCP-47 language code.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from pathlib import Path
 from typing import Any
@@ -241,17 +242,12 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             ctx.api.youtube().captions().download(id=caption_id, tfmt=output_format),
             detail=f"{video_id}/{caption_id}",
         )
-        if isinstance(payload, str):
-            content = payload.encode("utf-8")
-        else:
-            content = bytes(payload)
+        content = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
 
         export_dir = ctx.settings.export_dir
         export_dir.mkdir(parents=True, exist_ok=True)
-        try:
+        with contextlib.suppress(OSError):
             export_dir.chmod(0o700)
-        except OSError:
-            pass
         path = _unique_path(export_dir, f"{_safe(video_id)}-{_safe(caption_id)}", output_format)
         path.write_bytes(content)
         return (

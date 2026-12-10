@@ -24,6 +24,8 @@ UploadWork = Callable[[ProgressCallback], str]
 
 @dataclass
 class UploadJob:
+    """Snapshot of one background upload's progress and result."""
+
     id: str
     label: str
     status: str = "queued"
@@ -69,7 +71,7 @@ class UploadJobManager:
             result = work(progress)
         except YouTubeStudioError as exc:
             self._finish(job, "failed", error=str(exc), message="failed")
-        except Exception as exc:  # noqa: BLE001 - background work must not kill the thread silently
+        except Exception as exc:  # background work must not kill the thread silently
             logger.exception("upload job %s failed", job.id)
             self._finish(
                 job,

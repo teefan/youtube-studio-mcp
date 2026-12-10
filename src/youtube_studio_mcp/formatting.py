@@ -18,6 +18,7 @@ _DURATION_RE = re.compile(
 
 
 def format_duration(iso_duration: str | None) -> str:
+    """Format an ISO 8601 duration as H:MM:SS or M:SS."""
     if not iso_duration:
         return "-"
     match = _DURATION_RE.match(iso_duration)
@@ -34,6 +35,7 @@ def format_duration(iso_duration: str | None) -> str:
 
 
 def format_number(value: Any) -> str:
+    """Format an integer/float with thousands separators."""
     if value is None or value == "":
         return "-"
     try:
@@ -45,14 +47,8 @@ def format_number(value: Any) -> str:
     return f"{number:,.2f}"
 
 
-def format_float(value: Any, digits: int = 2) -> str:
-    try:
-        return f"{float(value):.{digits}f}"
-    except (TypeError, ValueError):
-        return str(value)
-
-
 def truncate(text: str | None, limit: int = 500) -> str:
+    """Collapse whitespace and truncate text with an ellipsis."""
     if not text:
         return ""
     text = " ".join(str(text).split())
@@ -73,6 +69,7 @@ def utf16_len(text: str | None) -> int:
 
 
 def format_date(value: str | None) -> str:
+    """Format an ISO timestamp as YYYY-MM-DD HH:MM UTC."""
     if not value:
         return "-"
     try:
@@ -83,6 +80,8 @@ def format_date(value: str | None) -> str:
 
 
 def table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
+    """Render a Markdown table, escaping pipes and newlines."""
+
     def clean(value: Any) -> str:
         text = "-" if value is None or value == "" else str(value)
         return text.replace("|", "\\|").replace("\n", " ")
@@ -91,16 +90,17 @@ def table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
         "| " + " | ".join(clean(h) for h in headers) + " |",
         "| " + " | ".join("---" for _ in headers) + " |",
     ]
-    for row in rows:
-        lines.append("| " + " | ".join(clean(cell) for cell in row) + " |")
+    lines.extend("| " + " | ".join(clean(cell) for cell in row) + " |" for row in rows)
     return "\n".join(lines)
 
 
 def video_url(video_id: str) -> str:
+    """Return the canonical watch URL for a video ID."""
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
 def channel_url(channel_id: str, handle: str | None = None) -> str:
+    """Return a channel URL, preferring the @handle when known."""
     if handle:
         return f"https://www.youtube.com/{handle.lstrip('/')}"
     return f"https://www.youtube.com/channel/{channel_id}"

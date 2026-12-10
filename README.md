@@ -411,12 +411,14 @@ src/youtube_studio_mcp/
   auth.py            OAuth flow, token refresh, permissions
   config.py          env settings and scope profiles
   languages.py       BCP-47 validation + caption filename inference
+  limits.py          shared YouTube/tool limits and quota constants
   media.py           ffprobe inspection and upload path validation
   quota.py           local quota ledger
   uploads.py         in-process background upload jobs
   api/client.py      Data/Analytics clients, resumable upload, error mapping
   tools/*.py         MCP tool groups (account, videos, validation, analytics,
-                     comments, playlists, captions, diagnostics)
+                     comments, playlists, captions, diagnostics) plus pure
+                     video_metadata helpers
   mcp_server.py      server assembly + stdio/streamable HTTP
   cli.py             auth/status/doctor/quota/mcp commands
 ```

@@ -17,6 +17,11 @@ from pathlib import Path
 
 from youtube_studio_mcp.config import Settings
 from youtube_studio_mcp.errors import ToolInputError
+from youtube_studio_mcp.limits import (
+    CAPTION_MAX_BYTES,
+    SHORTS_MAX_SECONDS,
+    THUMBNAIL_MAX_BYTES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,14 +39,13 @@ VIDEO_EXTENSIONS = {
     ".3gpp",
 }
 CAPTION_EXTENSIONS = {".srt", ".vtt", ".sbv"}
-CAPTION_MAX_BYTES = 20 * 1024 * 1024  # captions.insert ceiling
 THUMBNAIL_EXTENSIONS = {".jpg", ".jpeg", ".png"}
-THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024
-SHORTS_MAX_SECONDS = 180  # Current Shorts ceiling: 3 minutes.
 
 
 @dataclass(frozen=True)
 class MediaInfo:
+    """Facts from ffprobe about a local video or image file."""
+
     path: Path
     size_bytes: int
     mime_type: str
@@ -269,7 +273,7 @@ def validate_thumbnail_path(path: str, settings: Settings) -> Path:
 def describe_media(info: MediaInfo) -> str:
     parts = [f"file: {info.path}", f"size: {info.size_bytes / 1024**2:.1f} MiB"]
     if info.duration_seconds is not None:
-        minutes, seconds = divmod(int(round(info.duration_seconds)), 60)
+        minutes, seconds = divmod(round(info.duration_seconds), 60)
         parts.append(f"duration: {minutes}:{seconds:02d}")
     if info.effective_width and info.effective_height:
         orientation = info.orientation or "unknown"

@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 from youtube_studio_mcp.errors import ToolInputError
+from youtube_studio_mcp.limits import CAPTION_NAME_MAX_BYTES
 
 _LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 
@@ -77,9 +78,10 @@ def infer_caption_language(filename: str) -> str:
 def validate_caption_name(name: str, language: str) -> str:
     """Return a caption track name within YouTube's 150 UTF-8 byte limit."""
     name = (name or "").strip() or language
-    if len(name.encode("utf-8")) > 150:
+    byte_length = len(name.encode("utf-8"))
+    if byte_length > CAPTION_NAME_MAX_BYTES:
         raise ToolInputError(
-            f"caption track name is {len(name.encode('utf-8'))} UTF-8 bytes; "
-            "YouTube allows at most 150"
+            f"caption track name is {byte_length} UTF-8 bytes; YouTube allows at most "
+            f"{CAPTION_NAME_MAX_BYTES}"
         )
     return name

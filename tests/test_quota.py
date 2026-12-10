@@ -54,7 +54,7 @@ def test_ledger_survives_unwritable_path(tmp_path) -> None:
     assert ledger.usage_today()["general"]["calls"] == 0
 
 
-def test_read_only_blocks_writes(monkeypatch, tmp_path) -> None:
+def test_read_only_blocks_writes(tmp_path) -> None:
     from youtube_studio_mcp.api.client import ApiClient
 
     settings = Settings(

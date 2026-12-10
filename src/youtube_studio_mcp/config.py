@@ -31,6 +31,7 @@ SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
 
 DEFAULT_SCOPES_PROFILE = "manage"
 DEFAULT_PRIVACY = "private"
+PRIVACY_VALUES = frozenset({"private", "unlisted", "public"})
 MAX_UPLOAD_BYTES = 256 * 1024**3  # YouTube's per-file ceiling: 256 GB / 12 hours.
 
 _APP_DIR = "youtube-studio-mcp"
@@ -92,6 +93,8 @@ def _parse_roots(raw: str | None) -> tuple[Path, ...]:
 
 @dataclass(frozen=True)
 class Settings:
+    """Environment-driven server configuration and XDG paths."""
+
     config_dir: Path = field(default_factory=_default_config_dir)
     state_dir: Path = field(default_factory=_default_state_dir)
     client_secrets_path: Path | None = None
@@ -157,7 +160,7 @@ def get_settings() -> Settings:
         )
 
     privacy = os.environ.get("YTSTUDIO_DEFAULT_PRIVACY", DEFAULT_PRIVACY).strip().lower()
-    if privacy not in {"private", "unlisted", "public"}:
+    if privacy not in PRIVACY_VALUES:
         raise ValueError("YTSTUDIO_DEFAULT_PRIVACY must be private, unlisted, or public")
 
     config_dir = Path(os.environ.get("YTSTUDIO_CONFIG_DIR", _default_config_dir())).expanduser()

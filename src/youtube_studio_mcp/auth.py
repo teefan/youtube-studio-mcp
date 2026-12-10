@@ -6,6 +6,7 @@ token, so it is written atomically with mode 600 and never logged.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -39,6 +40,8 @@ SCOPE_LABELS = {
 
 @dataclass(frozen=True)
 class TokenStatus:
+    """Snapshot of a local OAuth token file and its scopes."""
+
     path: Path
     exists: bool
     valid: bool
@@ -108,10 +111,8 @@ def token_status(settings: Settings | None = None) -> TokenStatus:
 
 def _write_credentials(credentials: Credentials, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
 
     payload = credentials.to_json()
     fd, tmp_name = tempfile.mkstemp(prefix=".token-", suffix=".json", dir=path.parent)

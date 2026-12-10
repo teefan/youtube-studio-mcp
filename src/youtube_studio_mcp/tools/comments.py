@@ -8,6 +8,11 @@ from mcp.server.mcpserver import MCPServer
 
 from youtube_studio_mcp.errors import ToolInputError, YouTubeStudioError
 from youtube_studio_mcp.formatting import format_number, truncate, utf16_len
+from youtube_studio_mcp.limits import (
+    COMMENT_TEXT_MAX_UTF16,
+    MAX_COMMENT_IDS,
+    MAX_COMMENT_THREADS,
+)
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.tools.common import DESTRUCTIVE_TOOL, READ_TOOL, WRITE_TOOL, guarded
 
@@ -15,7 +20,7 @@ MODERATION_STATUSES = {"published", "heldForReview", "rejected"}
 LIST_MODERATION_STATUSES = {"published", "heldForReview"}
 
 
-def _comment_line(comment: dict, *, indent: str = "") -> str:
+def _comment_line(comment: dict[str, Any], *, indent: str = "") -> str:
     snippet = comment.get("snippet", {})
     author = snippet.get("authorDisplayName") or "(unknown author)"
     published = str(snippet.get("publishedAt", ""))[:16].replace("T", " ")
@@ -23,15 +28,18 @@ def _comment_line(comment: dict, *, indent: str = "") -> str:
     status = snippet.get("moderationStatus")
     status_text = f" · {status}" if status and status != "published" else ""
     text = truncate(snippet.get("textDisplay") or snippet.get("textOriginal"), 900)
-    header = (
+    return (
         f"{indent}**{author}** · {published} · {likes} likes{status_text}\n"
         f"{indent}comment_id: `{comment.get('id', '-')}`\n"
         f"{indent}{text}"
     )
-    return header
 
 
-def _format_thread(index: int, thread: dict, include_replies: bool) -> str:
+def _format_thread(
+    index: int,
+    thread: dict[str, Any],
+    include_replies: bool,
+) -> str:
     snippet = thread.get("snippet", {})
     top = snippet.get("topLevelComment") or {}
     total_replies = int(snippet.get("totalReplyCount") or 0)
@@ -40,8 +48,7 @@ def _format_thread(index: int, thread: dict, include_replies: bool) -> str:
         replies = (thread.get("replies") or {}).get("comments") or []
         if replies:
             lines.append(f"\nReplies ({len(replies)} of {total_replies} shown):")
-            for reply in replies:
-                lines.append(_comment_line(reply, indent="> "))
+            lines.extend(_comment_line(reply, indent="> ") for reply in replies)
         elif total_replies:
             lines.append(
                 f"\nReplies: {total_replies} exist but were not returned; "
@@ -58,12 +65,13 @@ def _validate_comment_ids(comment_ids: list[str]) -> list[str]:
     ]
     if not clean:
         raise ToolInputError("comment_ids must contain at least one comment ID")
-    if len(clean) > 50:
-        raise ToolInputError("at most 50 comment IDs per call")
+    if len(clean) > MAX_COMMENT_IDS:
+        raise ToolInputError(f"at most {MAX_COMMENT_IDS} comment IDs per call")
     return clean
 
 
 def validate_moderation(status: str, ban_author: bool, confirm: bool) -> str:
+    """Validate a comments.setModerationStatus request."""
     status = (status or "").strip()
     if status not in MODERATION_STATUSES:
         raise ToolInputError("status must be one of " + ", ".join(sorted(MODERATION_STATUSES)))
@@ -101,7 +109,7 @@ def build_top_level_comment_body(channel_id: str, video_id: str, text: str) -> d
     }
 
 
-def set_comment_moderation(
+def _set_comment_moderation(
     api: Any,
     comment_ids: list[str],
     status: str,
@@ -130,7 +138,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
     @guarded
     def youtube_list_comments(
         video_id: str = "",
-        max_results: int = 20,
+        limit: int = 20,
         include_replies: bool = True,
         order: str = "time",
         search_terms: str = "",
@@ -141,7 +149,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
 
         Args:
             video_id: Limit to one video; omit for all videos on the channel.
-            max_results: Threads to return (1-100, default 20).
+            limit: Threads to return (1-100, default 20).
             include_replies: Include the replies bundled with each thread.
             order: time (newest first) or relevance (video-specific only).
             search_terms: Optional words to filter comments.
@@ -161,10 +169,10 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             raise ToolInputError("order=relevance requires a video_id")
         if order == "relevance" and search_terms.strip():
             raise ToolInputError("search_terms cannot be combined with order=relevance")
-        max_results = max(1, min(int(max_results), 100))
+        limit = max(1, min(int(limit), MAX_COMMENT_THREADS))
         params: dict[str, Any] = {
             "part": "snippet,replies" if include_replies else "snippet",
-            "maxResults": max_results,
+            "maxResults": limit,
             "order": order,
             "textFormat": "plainText",
         }
@@ -221,8 +229,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             raise ToolInputError("video_id is required")
         if not text:
             raise ToolInputError("text is required")
-        if utf16_len(text) > 10_000:
-            raise ToolInputError("comment text exceeds 10,000 characters")
+        if utf16_len(text) > COMMENT_TEXT_MAX_UTF16:
+            raise ToolInputError(f"comment text exceeds {COMMENT_TEXT_MAX_UTF16:,} characters")
 
         body = build_top_level_comment_body(ctx.api.channel_id(), video_id, text)
         response = ctx.api.execute(
@@ -255,8 +263,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             raise ToolInputError("comment_id is required")
         if not text:
             raise ToolInputError("text is required")
-        if utf16_len(text) > 10_000:
-            raise ToolInputError("comment text exceeds 10,000 characters")
+        if utf16_len(text) > COMMENT_TEXT_MAX_UTF16:
+            raise ToolInputError(f"comment text exceeds {COMMENT_TEXT_MAX_UTF16:,} characters")
 
         response = ctx.api.execute(
             "comments.insert",
@@ -303,7 +311,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         """
         ids = _validate_comment_ids(comment_ids)
         status = validate_moderation(status, ban_author, confirm)
-        set_comment_moderation(ctx.api, ids, status, ban_author=ban_author)
+        _set_comment_moderation(ctx.api, ids, status, ban_author=ban_author)
         suffix = " The author was also banned." if ban_author else ""
         permanence = " This rejection is permanent." if status == "rejected" else ""
         return f"Set moderation status to {status} for {len(ids)} comment(s).{suffix}{permanence}"

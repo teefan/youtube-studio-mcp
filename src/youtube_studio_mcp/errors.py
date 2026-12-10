@@ -44,7 +44,9 @@ _HINTS: dict[str, str] = {
     "commentsDisabled": "Comments are disabled for this video.",
     "videoNotFound": "No video with that ID is visible to the authenticated account.",
     "channelNotFound": "No channel is associated with the authenticated account.",
-    "processingFailure": "YouTube could not process this video. Check the file codec and container.",
+    "processingFailure": (
+        "YouTube could not process this video. Check the file codec and container."
+    ),
     "publisherQuotaExceeded": "The upload quota for this project has been exhausted.",
     "rateLimitExceeded": (
         "Google rate-limited the request. Wait a few seconds and retry; the client already "

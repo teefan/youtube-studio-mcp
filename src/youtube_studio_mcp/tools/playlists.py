@@ -7,13 +7,18 @@ from typing import Any
 from googleapiclient.http import MediaFileUpload
 from mcp.server.mcpserver import MCPServer
 
+from youtube_studio_mcp.config import PRIVACY_VALUES
 from youtube_studio_mcp.errors import ToolInputError, YouTubeStudioError
 from youtube_studio_mcp.formatting import format_number, table, truncate, utf16_len
+from youtube_studio_mcp.limits import (
+    MAX_PLAYLIST_ITEMS,
+    PLAYLIST_DESCRIPTION_MAX_UTF16,
+    PLAYLIST_ITEM_NOTE_MAX_UTF16,
+    PLAYLIST_TITLE_MAX_UTF16,
+)
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.media import probe_media, validate_thumbnail_path
 from youtube_studio_mcp.tools.common import READ_TOOL, WRITE_TOOL, guarded
-
-PLAYLIST_PRIVACY = {"private", "unlisted", "public"}
 
 
 def build_playlist_update(
@@ -39,22 +44,25 @@ def build_playlist_update(
         title = title.strip()
         if not title:
             raise ToolInputError("title cannot be empty")
-        if utf16_len(title) > 150:
+        title_length = utf16_len(title)
+        if title_length > PLAYLIST_TITLE_MAX_UTF16:
             raise ToolInputError(
-                f"playlist title is {utf16_len(title)} UTF-16 code units; "
-                "YouTube allows at most 150"
+                f"playlist title is {title_length} UTF-16 code units; "
+                f"YouTube allows at most {PLAYLIST_TITLE_MAX_UTF16}"
             )
         body_snippet["title"] = title
     if description is not None:
-        if utf16_len(description) > 5000:
-            raise ToolInputError("playlist description exceeds 5,000 characters")
+        if utf16_len(description) > PLAYLIST_DESCRIPTION_MAX_UTF16:
+            raise ToolInputError(
+                f"playlist description exceeds {PLAYLIST_DESCRIPTION_MAX_UTF16:,} characters"
+            )
         body_snippet["description"] = description
 
-    body: dict[str, Any] = {"id": playlist.get("id", ""), "snippet": body_snippet}
+    body: dict[str, Any] = {"id": _playlist_id(playlist), "snippet": body_snippet}
     parts = ["snippet"]
     if privacy_status is not None:
         privacy = privacy_status.strip().lower()
-        if privacy not in PLAYLIST_PRIVACY:
+        if privacy not in PRIVACY_VALUES:
             raise ToolInputError("privacy_status must be private, unlisted, or public")
         body["status"] = {"privacyStatus": privacy}
         parts.append("status")
@@ -82,13 +90,18 @@ def build_playlist_item_update(
         raise YouTubeStudioError("playlist item is missing its playlist/video identifiers")
     if position is not None and int(position) < 0:
         raise ToolInputError("position must be zero or greater")
-    if note is not None and utf16_len(note) > 280:
-        raise ToolInputError("playlist item note exceeds YouTube's 280-character limit")
+    if note is not None and utf16_len(note) > PLAYLIST_ITEM_NOTE_MAX_UTF16:
+        raise ToolInputError(
+            f"playlist item note exceeds YouTube's {PLAYLIST_ITEM_NOTE_MAX_UTF16}-character limit"
+        )
 
     content = item.get("contentDetails") or {}
     current_position = snippet.get("position")
+    item_id = str(item.get("id") or "").strip()
+    if not item_id:
+        raise YouTubeStudioError("playlist item is missing its ID")
     body: dict[str, Any] = {
-        "id": item.get("id", ""),
+        "id": item_id,
         "snippet": {
             "playlistId": playlist_id,
             "resourceId": resource,
@@ -109,7 +122,16 @@ def playlist_url(playlist_id: str) -> str:
     return f"https://www.youtube.com/playlist?list={playlist_id}"
 
 
+def _playlist_id(playlist: dict[str, Any]) -> str:
+    playlist_id = str(playlist.get("id") or "").strip()
+    if not playlist_id:
+        raise YouTubeStudioError("playlist is missing its ID")
+    return playlist_id
+
+
 def register(mcp: MCPServer, ctx: AppContext) -> None:
+    # ------------------------------------------------------------------ reads
+
     @mcp.tool(annotations=READ_TOOL)
     @guarded
     def youtube_list_playlists(limit: int = 25, page_token: str = "") -> str:
@@ -166,7 +188,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         playlist_id = (playlist_id or "").strip()
         if not playlist_id:
             raise ToolInputError("playlist_id is required")
-        limit = max(1, min(int(limit), 50))
+        limit = max(1, min(int(limit), MAX_PLAYLIST_ITEMS))
         params: dict[str, Any] = {
             "part": "snippet,contentDetails,status",
             "playlistId": playlist_id,
@@ -209,6 +231,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             lines.append(f"\nNext page token: `{response['nextPageToken']}`")
         return "\n".join(lines)
 
+    # ------------------------------------------------------- playlist metadata
+
     @mcp.tool(annotations=WRITE_TOOL)
     @guarded
     def youtube_create_playlist(
@@ -226,10 +250,12 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         title = (title or "").strip()
         if not title:
             raise ToolInputError("title is required")
-        if utf16_len(title) > 150:
-            raise ToolInputError("playlist title exceeds 150 UTF-16 code units")
+        if utf16_len(title) > PLAYLIST_TITLE_MAX_UTF16:
+            raise ToolInputError(
+                f"playlist title exceeds {PLAYLIST_TITLE_MAX_UTF16} UTF-16 code units"
+            )
         privacy = (privacy_status or "private").strip().lower()
-        if privacy not in PLAYLIST_PRIVACY:
+        if privacy not in PRIVACY_VALUES:
             raise ToolInputError("privacy_status must be private, unlisted, or public")
         body: dict[str, Any] = {
             "snippet": {"title": title, "description": description or ""},
@@ -241,9 +267,11 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             detail=title[:80],
         )
         playlist_id = str(response.get("id", ""))
+        created_title = response.get("snippet", {}).get("title", title)
+        created_privacy = response.get("status", {}).get("privacyStatus", privacy)
         return (
-            f"Created playlist `{playlist_id}` — {response.get('snippet', {}).get('title', title)}\n"
-            f"Privacy: {response.get('status', {}).get('privacyStatus', privacy)}\n"
+            f"Created playlist `{playlist_id}` — {created_title}\n"
+            f"Privacy: {created_privacy}\n"
             f"URL: {playlist_url(playlist_id)}"
         )
 
@@ -290,6 +318,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             f"URL: {playlist_url(playlist_id)}"
         )
 
+    # -------------------------------------------------------- playlist items
+
     @mcp.tool(annotations=WRITE_TOOL)
     @guarded
     def youtube_add_to_playlist(
@@ -310,8 +340,11 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         video_id = (video_id or "").strip()
         if not playlist_id or not video_id:
             raise ToolInputError("playlist_id and video_id are required")
-        if note and utf16_len(note) > 280:
-            raise ToolInputError("playlist item note exceeds YouTube's 280-character limit")
+        if note and utf16_len(note) > PLAYLIST_ITEM_NOTE_MAX_UTF16:
+            raise ToolInputError(
+                f"playlist item note exceeds YouTube's "
+                f"{PLAYLIST_ITEM_NOTE_MAX_UTF16}-character limit"
+            )
         snippet: dict[str, Any] = {
             "playlistId": playlist_id,
             "resourceId": {"kind": "youtube#video", "videoId": video_id},
@@ -359,7 +392,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
                 part="snippet,contentDetails",
                 playlistId=playlist_id,
                 videoId=video_id,
-                maxResults=50,
+                maxResults=MAX_PLAYLIST_ITEMS,
             ),
             detail=f"{video_id} in {playlist_id}",
         )
@@ -401,7 +434,12 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             "playlistItems.list",
             ctx.api.youtube()
             .playlistItems()
-            .list(part="id", playlistId=playlist_id, videoId=video_id, maxResults=50),
+            .list(
+                part="id",
+                playlistId=playlist_id,
+                videoId=video_id,
+                maxResults=MAX_PLAYLIST_ITEMS,
+            ),
             detail=f"{video_id} in {playlist_id}",
         )
         items = response.get("items") or []
@@ -422,6 +460,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             f"Removed {video_id} from playlist {playlist_id} ({deleted} playlist item(s) deleted)."
         )
 
+    # ------------------------------------------------------------ cover image
+
     @mcp.tool(annotations=WRITE_TOOL)
     @guarded
     def youtube_set_playlist_cover(playlist_id: str, image_path: str) -> str:
@@ -437,11 +477,14 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             raise ToolInputError("playlist_id is required")
         path = validate_thumbnail_path(image_path, ctx.settings)
         info = probe_media(path)
-        if info.width and info.height:
-            if abs(info.width - info.height) > max(info.width, info.height) * 0.05:
-                raise ToolInputError(
-                    f"playlist cover must be square (1:1); got {info.width}x{info.height}"
-                )
+        if (
+            info.width
+            and info.height
+            and abs(info.width - info.height) > max(info.width, info.height) * 0.05
+        ):
+            raise ToolInputError(
+                f"playlist cover must be square (1:1); got {info.width}x{info.height}"
+            )
 
         listing = ctx.api.execute(
             "playlistImages.list",

@@ -1,0 +1,42 @@
+"""Shared YouTube and MCP tool limits.
+
+Keeping these in one module prevents title/description/tag limits from drifting
+between the upload, update, validation, and caption code paths.
+"""
+
+from __future__ import annotations
+
+# Video metadata
+VIDEO_TITLE_MAX_UTF16 = 100
+VIDEO_DESCRIPTION_MAX_UTF16 = 5000
+VIDEO_TAGS_MAX_UTF16 = 500
+
+# Playlists
+PLAYLIST_TITLE_MAX_UTF16 = 150
+PLAYLIST_DESCRIPTION_MAX_UTF16 = 5000
+PLAYLIST_ITEM_NOTE_MAX_UTF16 = 280
+
+# Comments and captions
+COMMENT_TEXT_MAX_UTF16 = 10_000
+CAPTION_NAME_MAX_BYTES = 150
+CAPTION_MAX_BYTES = 20 * 1024**2
+
+# Media
+THUMBNAIL_MAX_BYTES = 2 * 1024**2
+SHORTS_MAX_SECONDS = 180
+MAX_VIDEO_SECONDS = 12 * 60 * 60
+
+# Quota model
+WRITE_QUOTA_UNITS = 50
+GENERAL_QUOTA_LIMIT = 10_000
+SEARCH_QUOTA_LIMIT = 100
+UPLOAD_QUOTA_LIMIT = 100
+
+# List/page sizes
+MAX_VIDEO_LIST = 200
+MAX_COMMENT_THREADS = 100
+MAX_COMMENT_IDS = 50
+MAX_PLAYLIST_ITEMS = 50
+MAX_SEARCH_RESULTS = 50
+MAX_VIDEO_BATCH = 50
+MAX_ANALYTICS_ROWS = 200

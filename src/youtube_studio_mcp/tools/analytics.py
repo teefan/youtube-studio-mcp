@@ -15,6 +15,7 @@ from mcp.server.mcpserver import MCPServer
 
 from youtube_studio_mcp.errors import ToolInputError, YouTubeStudioError
 from youtube_studio_mcp.formatting import format_number, table, truncate, video_url
+from youtube_studio_mcp.limits import MAX_ANALYTICS_ROWS
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.tools.common import READ_TOOL, guarded
 
@@ -39,6 +40,7 @@ def resolve_period(
     *,
     max_days: int = 730,
 ) -> tuple[date, date]:
+    """Resolve an inclusive reporting period, defaulting to complete days."""
     if bool(start_date) != bool(end_date):
         raise ToolInputError("provide both start_date and end_date, or neither")
     if start_date and end_date:
@@ -80,6 +82,7 @@ def _cell(value: Any) -> str:
 
 
 def format_report(response: dict[str, Any], title: str, *, max_rows: int = 200) -> str:
+    """Render an Analytics API response as a Markdown report."""
     headers = [str(column.get("name", "")) for column in response.get("columnHeaders", [])]
     rows = response.get("rows") or []
     if not headers:
@@ -101,6 +104,7 @@ def format_report(response: dict[str, Any], title: str, *, max_rows: int = 200) 
 
 
 def format_totals(response: dict[str, Any], title: str) -> str:
+    """Render a single Analytics totals row as key/value lines."""
     headers = [str(column.get("name", "")) for column in response.get("columnHeaders", [])]
     rows = response.get("rows") or []
     if not headers or not rows:
@@ -175,7 +179,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         start_date: str = "",
         end_date: str = "",
         sort: str = "",
-        max_results: int = 100,
+        limit: int = 100,
         currency: str = "",
     ) -> str:
         """Run a custom YouTube Analytics query for the authenticated channel.
@@ -183,7 +187,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         Use this for questions the preset reports do not cover. Metrics and
         dimensions are comma-separated, with no spaces. Examples:
           metrics="views,estimatedMinutesWatched", dimensions="day"
-          metrics="views", dimensions="video", sort="-views", max_results=20
+          metrics="views", dimensions="video", sort="-views", limit=20
           metrics="views", dimensions="country"
           metrics="estimatedRevenue", start_date="2026-11-01", end_date="2026-11-30"
           metrics="views", dimensions="ageGroup,gender"
@@ -205,7 +209,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             start_date: YYYY-MM-DD (defaults to the last 28 complete days).
             end_date: YYYY-MM-DD.
             sort: Optional sort key, prefix with - for descending (e.g. -views).
-            max_results: Max rows (1-200, default 100).
+            limit: Max rows (1-200, default 100).
             currency: Optional ISO currency for revenue, e.g. USD.
         """
         metrics = _validate_name_list(metrics, "metrics")
@@ -215,14 +219,14 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         descending = sort.strip().startswith("-")
         sort_key = _validate_name_list(sort.strip().lstrip("-"), "sort")
         sort = f"-{sort_key}" if sort_key and descending else sort_key
-        max_results = max(1, min(int(max_results), 200))
+        limit = max(1, min(int(limit), MAX_ANALYTICS_ROWS))
         start, end = resolve_period(start_date, end_date)
         if currency and not _CURRENCY_RE.fullmatch(currency):
             raise ToolInputError("currency must be a 3-letter ISO code such as USD or VND")
 
         params: dict[str, Any] = {
             "metrics": metrics,
-            "maxResults": max_results,
+            "maxResults": limit,
         }
         if dimensions:
             params["dimensions"] = dimensions
@@ -234,7 +238,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             params["currency"] = currency.upper()
         response = _query(ctx, start, end, **params)
         label = f"{metrics}" + (f" by {dimensions}" if dimensions else " (totals)")
-        return format_report(response, f"{label}, {start} → {end}", max_rows=max_results)
+        return format_report(response, f"{label}, {start} → {end}", max_rows=limit)
 
     @mcp.tool(annotations=READ_TOOL)
     @guarded

@@ -50,7 +50,7 @@ def test_validate_video_path_enforces_allowed_roots(tmp_path) -> None:
         validate_video_path(str(outside), settings)
 
 
-def test_probe_media_without_ffprobe(monkeypatch, settings: Settings, tmp_path) -> None:
+def test_probe_media_without_ffprobe(monkeypatch, tmp_path) -> None:
     path = _make_file(tmp_path, "clip.mp4", b"x" * 1024)
     monkeypatch.setattr("youtube_studio_mcp.media.shutil.which", lambda _name: None)
     info = probe_media(path)

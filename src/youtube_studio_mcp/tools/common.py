@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 F = TypeVar("F", bound=Callable[..., Any])
 
 READ_TOOL = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
+LOCAL_READ_TOOL = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 WRITE_TOOL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 DESTRUCTIVE_TOOL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 

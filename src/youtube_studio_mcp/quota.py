@@ -21,14 +21,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from youtube_studio_mcp.formatting import table
+from youtube_studio_mcp.limits import (
+    GENERAL_QUOTA_LIMIT,
+    SEARCH_QUOTA_LIMIT,
+    UPLOAD_QUOTA_LIMIT,
+    WRITE_QUOTA_UNITS,
+)
+
 logger = logging.getLogger(__name__)
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
 LIMITS: dict[str, int | None] = {
-    "general": 10_000,
-    "search": 100,
-    "upload": 100,
+    "general": GENERAL_QUOTA_LIMIT,
+    "search": SEARCH_QUOTA_LIMIT,
+    "upload": UPLOAD_QUOTA_LIMIT,
     "analytics": None,
 }
 
@@ -72,6 +80,7 @@ _WRITE_METHODS = {
 
 
 def quota_bucket(method_name: str) -> str:
+    """Return the quota bucket for a YouTube API method."""
     if method_name == "videos.insert":
         return "upload"
     if method_name == "search.list":
@@ -80,9 +89,10 @@ def quota_bucket(method_name: str) -> str:
 
 
 def quota_units(method_name: str) -> int:
+    """Return the estimated quota units for a YouTube API method."""
     if method_name in {"videos.insert", "search.list"}:
         return 1
-    return 50 if method_name in _WRITE_METHODS else 1
+    return WRITE_QUOTA_UNITS if method_name in _WRITE_METHODS else 1
 
 
 def format_usage_report(
@@ -91,8 +101,7 @@ def format_usage_report(
     db_path: Path | None = None,
     available: bool = True,
 ) -> str:
-    from youtube_studio_mcp.formatting import table
-
+    """Render today's local quota usage as a Markdown table."""
     now = datetime.now(PACIFIC)
     rows = []
     for bucket in ("general", "search", "upload", "analytics"):
@@ -113,9 +122,10 @@ def format_usage_report(
         f"# Local quota ledger — {now:%Y-%m-%d %H:%M} Pacific",
         table(["Bucket", "Calls", "Units", "Daily limit", "Remaining (est.)"], rows),
         "",
-        "Assumptions: reads cost 1 unit, writes cost 50 units, search.list and "
-        "videos.insert each have a separate 100/day bucket, and other calls share "
-        "10,000 units/day. The daily quota resets at midnight Pacific Time.",
+        f"Assumptions: reads cost 1 unit, writes cost {WRITE_QUOTA_UNITS} units, "
+        f"search.list and videos.insert each have a separate {SEARCH_QUOTA_LIMIT}/day "
+        f"bucket, and other calls share {GENERAL_QUOTA_LIMIT:,} units/day. "
+        "The daily quota resets at midnight Pacific Time.",
     ]
     if db_path:
         lines.append(f"Ledger: {db_path} (this machine only; not account-wide).")
@@ -125,6 +135,8 @@ def format_usage_report(
 
 
 class QuotaLedger:
+    """SQLite-backed, best-effort ledger of API calls on this machine."""
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self._available = True
@@ -170,7 +182,8 @@ class QuotaLedger:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "INSERT INTO api_calls (ts, bucket, method, units, detail) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO api_calls (ts, bucket, method, units, detail) "
+                    "VALUES (?, ?, ?, ?, ?)",
                     (timestamp, bucket, method_name, units, detail[:300]),
                 )
         except (OSError, sqlite3.Error) as exc:

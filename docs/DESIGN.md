@@ -1,8 +1,8 @@
 # Design — youtube-studio-mcp
 
-Status: **v0.1 scaffold, core tools working**. This document covers what the
-project is, what it deliberately is not, and how the pieces fit before the tool
-surface grows.
+Status: **v0.1, core and vlog-packaging workflows working**. This document
+covers what the project is, what it deliberately is not, and how the pieces fit
+as the tool surface evolves.
 
 ## 1. Problem
 
@@ -82,6 +82,7 @@ MCP client (OpenCode / Claude / Cursor)
             ├── tools/analytics.py    channel/video/custom reports
             ├── tools/videos.py       list/get/upload/update/delete/thumb,
             │                         localizations
+            ├── tools/video_metadata.py  pure metadata/upload-body helpers
             ├── tools/comments.py     list/post/reply/moderate/delete
             ├── tools/playlists.py    list/update/create/add/reorder/cover
             ├── tools/captions.py     list/upload/batch/download
@@ -94,6 +95,7 @@ MCP client (OpenCode / Claude / Cursor)
             ├── auth.py               OAuth refresh, token persistence
             ├── api/client.py         googleapiclient services + retries
             ├── languages.py          BCP-47 validation + filename mapping
+            ├── limits.py             shared metadata/quota limits
             ├── media.py              ffprobe + path validation
             ├── quota.py              SQLite call ledger
             └── uploads.py            in-process background upload jobs
