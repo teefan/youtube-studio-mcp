@@ -1,0 +1,266 @@
+"""Comment threads, replies, moderation, and deletion."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from youtube_studio_mcp.errors import ToolInputError, YouTubeStudioError
+from youtube_studio_mcp.formatting import format_number, truncate
+from youtube_studio_mcp.mcp_context import AppContext
+from youtube_studio_mcp.tools.common import DESTRUCTIVE_TOOL, READ_TOOL, WRITE_TOOL, guarded
+
+MODERATION_STATUSES = {"published", "heldForReview", "rejected"}
+
+
+def _comment_line(comment: dict, *, indent: str = "") -> str:
+    snippet = comment.get("snippet", {})
+    author = snippet.get("authorDisplayName") or "(unknown author)"
+    published = str(snippet.get("publishedAt", ""))[:16].replace("T", " ")
+    likes = format_number(snippet.get("likeCount"))
+    status = snippet.get("moderationStatus")
+    status_text = f" · {status}" if status and status != "published" else ""
+    text = truncate(snippet.get("textDisplay") or snippet.get("textOriginal"), 900)
+    header = (
+        f"{indent}**{author}** · {published} · {likes} likes{status_text}\n"
+        f"{indent}comment_id: `{comment.get('id', '-')}`\n"
+        f"{indent}{text}"
+    )
+    return header
+
+
+def _format_thread(index: int, thread: dict, include_replies: bool) -> str:
+    snippet = thread.get("snippet", {})
+    top = snippet.get("topLevelComment") or {}
+    total_replies = int(snippet.get("totalReplyCount") or 0)
+    lines = [f"### {index}. thread `{thread.get('id', '-')}`", _comment_line(top)]
+    if include_replies:
+        replies = (thread.get("replies") or {}).get("comments") or []
+        if replies:
+            lines.append(f"\nReplies ({len(replies)} of {total_replies} shown):")
+            for reply in replies:
+                lines.append(_comment_line(reply, indent="> "))
+        elif total_replies:
+            lines.append(
+                f"\nReplies: {total_replies} exist but were not returned; "
+                "use comments.list with the parent comment ID if needed."
+            )
+    else:
+        lines.append(f"Replies: {total_replies} (not expanded)")
+    return "\n".join(lines)
+
+
+def _validate_comment_ids(comment_ids: list[str]) -> list[str]:
+    clean = [
+        str(comment_id).strip() for comment_id in (comment_ids or []) if str(comment_id).strip()
+    ]
+    if not clean:
+        raise ToolInputError("comment_ids must contain at least one comment ID")
+    if len(clean) > 50:
+        raise ToolInputError("at most 50 comment IDs per call")
+    return clean
+
+
+def validate_moderation(status: str, ban_author: bool, confirm: bool) -> str:
+    status = (status or "").strip()
+    if status not in MODERATION_STATUSES:
+        raise ToolInputError("status must be one of " + ", ".join(sorted(MODERATION_STATUSES)))
+    if status == "rejected" and not confirm:
+        raise ToolInputError(
+            "rejecting comments is irreversible. Call again with confirm=True if you "
+            "have verified the comment IDs, or use heldForReview for reversible review."
+        )
+    if ban_author and status != "rejected":
+        raise ToolInputError("ban_author is only valid when status=rejected")
+    return status
+
+
+def register(mcp: MCPServer, ctx: AppContext) -> None:
+    @mcp.tool(annotations=READ_TOOL)
+    @guarded
+    def youtube_list_comments(
+        video_id: str = "",
+        max_results: int = 20,
+        include_replies: bool = True,
+        order: str = "time",
+        search_terms: str = "",
+        moderation_status: str = "",
+        page_token: str = "",
+    ) -> str:
+        """List comment threads for a video or the whole channel.
+
+        Args:
+            video_id: Limit to one video; omit for all videos on the channel.
+            max_results: Threads to return (1-50, default 20).
+            include_replies: Include the replies bundled with each thread.
+            order: time (newest first) or relevance (video-specific only).
+            search_terms: Optional words to filter comments.
+            moderation_status: Filter by published, heldForReview, likelySpam, or rejected.
+            page_token: Opaque token from a previous call.
+
+        The authenticated account must own the channel or have moderator access.
+        By default YouTube returns only published threads; set
+        moderation_status=heldForReview to review comments awaiting moderation.
+        """
+        order = (order or "time").strip().lower()
+        if order not in {"time", "relevance"}:
+            raise ToolInputError("order must be time or relevance")
+        video_id = (video_id or "").strip()
+        if order == "relevance" and not video_id:
+            raise ToolInputError("order=relevance requires a video_id")
+        if order == "relevance" and search_terms.strip():
+            raise ToolInputError("search_terms cannot be combined with order=relevance")
+        max_results = max(1, min(int(max_results), 50))
+        params: dict[str, Any] = {
+            "part": "snippet,replies" if include_replies else "snippet",
+            "maxResults": max_results,
+            "order": order,
+            "textFormat": "plainText",
+        }
+        if video_id:
+            params["videoId"] = video_id
+        else:
+            params["allThreadsRelatedToChannelId"] = ctx.api.channel_id()
+        if search_terms.strip():
+            params["searchTerms"] = search_terms.strip()
+        if moderation_status:
+            moderation_status = moderation_status.strip()
+            if moderation_status not in {"published", "heldForReview", "likelySpam", "rejected"}:
+                raise ToolInputError(
+                    "moderation_status must be published, heldForReview, likelySpam, or rejected"
+                )
+            params["moderationStatus"] = moderation_status
+        if page_token:
+            params["pageToken"] = page_token
+
+        response = ctx.api.execute(
+            "commentThreads.list",
+            ctx.api.youtube().commentThreads().list(**params),
+            detail=video_id or "all channel comments",
+        )
+        threads = response.get("items") or []
+        if not threads:
+            return "No comment threads found."
+        body = "\n\n".join(
+            _format_thread(index, thread, include_replies)
+            for index, thread in enumerate(threads, 1)
+        )
+        lines = [
+            f"# Comment threads ({len(threads)} shown)",
+            body,
+        ]
+        if response.get("nextPageToken"):
+            lines.append(f"\nNext page token: `{response['nextPageToken']}`")
+        lines.append(
+            "\nUse `youtube_reply_to_comment` with a comment_id, or "
+            "`youtube_moderate_comments` with one or more IDs."
+        )
+        return "\n".join(lines)
+
+    @mcp.tool(annotations=WRITE_TOOL)
+    @guarded
+    def youtube_reply_to_comment(comment_id: str, text: str) -> str:
+        """Reply to a comment as the channel. Text is limited to 10,000 characters.
+
+        Requires the manage scope profile (youtube.force-ssl).
+        """
+        comment_id = (comment_id or "").strip()
+        text = (text or "").strip()
+        if not comment_id:
+            raise ToolInputError("comment_id is required")
+        if not text:
+            raise ToolInputError("text is required")
+        if len(text) > 10_000:
+            raise ToolInputError("comment text exceeds 10,000 characters")
+
+        response = ctx.api.execute(
+            "comments.insert",
+            ctx.api.youtube()
+            .comments()
+            .insert(
+                part="snippet", body={"snippet": {"parentId": comment_id, "textOriginal": text}}
+            ),
+            detail=comment_id,
+        )
+        snippet = response.get("snippet", {})
+        video_id = snippet.get("videoId", "")
+        url = (
+            f"https://www.youtube.com/watch?v={video_id}&lc={response.get('id')}"
+            if video_id
+            else "-"
+        )
+        return (
+            f"Reply posted: `{response.get('id', '-')}`\n"
+            f"Author: {snippet.get('authorDisplayName', '-')}\n"
+            f"URL: {url}"
+        )
+
+    @mcp.tool(annotations=DESTRUCTIVE_TOOL)
+    @guarded
+    def youtube_moderate_comments(
+        comment_ids: list[str],
+        status: str,
+        ban_author: bool = False,
+        confirm: bool = False,
+    ) -> str:
+        """Set moderation status on one or more comments.
+
+        Args:
+            comment_ids: Comment IDs to update (max 50).
+            status: published, heldForReview, or rejected.
+            ban_author: Also ban the author (only valid with rejected).
+            confirm: Required when status is rejected.
+
+        `rejected` is irreversible: Google does not allow a rejected comment to
+        return to published, and rejecting a top-level comment hides all of its
+        replies. `heldForReview` and `published` remain reversible. The account
+        must own the channel or be a moderator.
+        """
+        ids = _validate_comment_ids(comment_ids)
+        status = validate_moderation(status, ban_author, confirm)
+        ctx.api.execute(
+            "comments.setModerationStatus",
+            ctx.api.youtube()
+            .comments()
+            .setModerationStatus(ids=ids, moderationStatus=status, banAuthor=bool(ban_author)),
+            detail=f"{len(ids)} comments -> {status}",
+        )
+        suffix = " The author was also banned." if ban_author else ""
+        permanence = " This rejection is permanent." if status == "rejected" else ""
+        return f"Set moderation status to {status} for {len(ids)} comment(s).{suffix}{permanence}"
+
+    @mcp.tool(annotations=DESTRUCTIVE_TOOL)
+    @guarded
+    def youtube_delete_comment(comment_id: str, confirm: bool = False) -> str:
+        """Permanently delete a comment. Requires confirm=True.
+
+        The first call returns the comment text as a preview. Prefer
+        `youtube_moderate_comments` with status=heldForReview when reversible
+        review is enough.
+        """
+        comment_id = (comment_id or "").strip()
+        if not comment_id:
+            raise ToolInputError("comment_id is required")
+        response = ctx.api.execute(
+            "comments.list",
+            ctx.api.youtube().comments().list(part="snippet", id=comment_id),
+            detail=comment_id,
+        )
+        items = response.get("items") or []
+        if not items:
+            raise YouTubeStudioError(f"no comment found with ID {comment_id!r}")
+        comment = items[0]
+        if not confirm:
+            return (
+                f"Preview: would permanently delete comment `{comment_id}` by "
+                f"{comment.get('snippet', {}).get('authorDisplayName', '(unknown)')}:\n"
+                f"{truncate(comment.get('snippet', {}).get('textDisplay'), 500)}\n"
+                "Call again with confirm=True to delete."
+            )
+        ctx.api.execute(
+            "comments.delete",
+            ctx.api.youtube().comments().delete(id=comment_id),
+            detail=comment_id,
+        )
+        return f"Deleted comment `{comment_id}`. This is permanent."

@@ -1,0 +1,624 @@
+"""Video listing, uploads (including Shorts), metadata updates, and deletion."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from googleapiclient.http import MediaFileUpload
+from mcp.server.mcpserver import MCPServer
+
+from youtube_studio_mcp.api.client import VIDEO_PARTS
+from youtube_studio_mcp.errors import ToolInputError, YouTubeStudioError
+from youtube_studio_mcp.formatting import (
+    format_duration,
+    format_number,
+    table,
+    truncate,
+    video_url,
+)
+from youtube_studio_mcp.mcp_context import AppContext
+from youtube_studio_mcp.media import (
+    describe_media,
+    probe_media,
+    validate_thumbnail_path,
+    validate_video_path,
+)
+from youtube_studio_mcp.tools.common import DESTRUCTIVE_TOOL, READ_TOOL, WRITE_TOOL, guarded
+
+ALLOWED_PRIVACY = {"private", "unlisted", "public"}
+ALLOWED_LICENSES = {"youtube", "creativeCommon"}
+
+
+def _validate_privacy(value: str) -> str:
+    privacy = (value or "").strip().lower()
+    if privacy not in ALLOWED_PRIVACY:
+        raise ToolInputError("privacy_status must be private, unlisted, or public")
+    return privacy
+
+
+def _normalize_publish_at(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ToolInputError(
+            "publish_at must be an ISO 8601 date-time with a timezone, "
+            "for example 2026-12-20T19:00:00+07:00"
+        ) from exc
+    if parsed.tzinfo is None:
+        raise ToolInputError("publish_at must include a timezone offset")
+    return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def build_upload_body(
+    *,
+    title: str,
+    description: str,
+    tags: list[str] | None,
+    category_id: str,
+    privacy_status: str,
+    publish_at: str | None,
+    made_for_kids: bool,
+    contains_synthetic_media: bool | None,
+    license: str | None,
+    embeddable: bool,
+    public_stats_viewable: bool,
+    default_language: str | None,
+    default_audio_language: str | None,
+) -> dict[str, Any]:
+    title = (title or "").strip()
+    if not title:
+        raise ToolInputError("title is required")
+    if len(title) > 100:
+        raise ToolInputError(f"title is {len(title)} characters; YouTube allows at most 100")
+    if len(description or "") > 5000:
+        raise ToolInputError("description exceeds YouTube's 5,000-character limit")
+
+    clean_tags = [str(tag).strip() for tag in (tags or []) if str(tag).strip()]
+    if clean_tags and sum(len(tag) for tag in clean_tags) + len(clean_tags) - 1 > 500:
+        raise ToolInputError("tags exceed YouTube's 500-character limit")
+    if not str(category_id).isdigit():
+        raise ToolInputError("category_id must be a numeric YouTube category ID")
+
+    privacy = _validate_privacy(privacy_status)
+    publish_at = _normalize_publish_at(publish_at)
+    if publish_at and privacy != "private":
+        raise ToolInputError("scheduled uploads must stay private until publish_at fires")
+
+    if license and license not in ALLOWED_LICENSES:
+        raise ToolInputError("license must be youtube or creativeCommon")
+
+    snippet: dict[str, Any] = {
+        "title": title,
+        "description": description or "",
+        "categoryId": str(category_id),
+    }
+    if clean_tags:
+        snippet["tags"] = clean_tags
+    if default_language:
+        snippet["defaultLanguage"] = default_language
+    if default_audio_language:
+        snippet["defaultAudioLanguage"] = default_audio_language
+
+    status: dict[str, Any] = {
+        "privacyStatus": privacy,
+        "selfDeclaredMadeForKids": bool(made_for_kids),
+        "embeddable": bool(embeddable),
+        "publicStatsViewable": bool(public_stats_viewable),
+    }
+    if publish_at:
+        status["publishAt"] = publish_at
+    if license:
+        status["license"] = license
+    if contains_synthetic_media is not None:
+        status["containsSyntheticMedia"] = bool(contains_synthetic_media)
+
+    return {"snippet": snippet, "status": status}
+
+
+def _video_title(video: dict) -> str:
+    return str(video.get("snippet", {}).get("title") or "(untitled)")
+
+
+def _summary(video: dict, *, description_limit: int = 4000) -> str:
+    snippet = video.get("snippet", {})
+    stats = video.get("statistics", {})
+    status = video.get("status", {})
+    content = video.get("contentDetails", {})
+    video_id = str(video.get("id", ""))
+    lines = [
+        f"# {_video_title(video)}",
+        f"ID: {video_id}",
+        f"URL: {video_url(video_id)}",
+        f"Published: {snippet.get('publishedAt', '-')}",
+        f"Privacy: {status.get('privacyStatus', '-')}"
+        + (f" (scheduled {status['publishAt']})" if status.get("publishAt") else ""),
+        f"Upload status: {status.get('uploadStatus', '-')}",
+        f"Duration: {format_duration(content.get('duration'))}",
+        f"Views: {format_number(stats.get('viewCount'))} | "
+        f"Likes: {format_number(stats.get('likeCount'))} | "
+        f"Comments: {format_number(stats.get('commentCount'))}",
+        f"Category: {snippet.get('categoryId', '-')} | "
+        f"Made for kids: {status.get('madeForKids', status.get('selfDeclaredMadeForKids', '-'))}",
+    ]
+    if status.get("license"):
+        lines.append(f"License: {status['license']}")
+    if snippet.get("tags"):
+        lines.append(f"Tags: {', '.join(snippet['tags'])}")
+    if snippet.get("defaultLanguage"):
+        lines.append(f"Default language: {snippet['defaultLanguage']}")
+    if video.get("localizations"):
+        lines.append(f"Localizations: {', '.join(sorted(video['localizations']))}")
+    thumbnails = snippet.get("thumbnails") or {}
+    best = thumbnails.get("maxres") or thumbnails.get("high") or thumbnails.get("default") or {}
+    if best.get("url"):
+        lines.append(f"Thumbnail: {best['url']}")
+
+    description = snippet.get("description") or ""
+    if description:
+        if len(description) > description_limit:
+            description = description[:description_limit].rstrip() + "\n… (truncated)"
+        lines.extend(["", "## Description", description])
+    return "\n".join(lines)
+
+
+def register(mcp: MCPServer, ctx: AppContext) -> None:
+    @mcp.tool(annotations=READ_TOOL)
+    @guarded
+    def youtube_list_videos(limit: int = 20, page_token: str = "") -> str:
+        """List recent uploads in reverse-chronological order (newest first).
+
+        Args:
+            limit: Number of videos to return (1-200, default 20).
+            page_token: Opaque token from a previous call to fetch the next page.
+
+        Uses the channel's uploads playlist, not search.list, so it costs 1
+        quota unit per 50 videos instead of the scarce search bucket.
+        """
+        limit = max(1, min(int(limit), 200))
+        videos, next_token = ctx.api.fetch_uploads(limit, page_token or None)
+        if not videos:
+            return "No videos found on this channel."
+        rows = []
+        for video in videos:
+            snippet = video.get("snippet", {})
+            status = video.get("status", {})
+            stats = video.get("statistics", {})
+            rows.append(
+                [
+                    video.get("id", "-"),
+                    str(snippet.get("publishedAt", ""))[:10] or "-",
+                    status.get("privacyStatus", "-"),
+                    format_duration(video.get("contentDetails", {}).get("duration")),
+                    format_number(stats.get("viewCount")),
+                    format_number(stats.get("likeCount")),
+                    format_number(stats.get("commentCount")),
+                    truncate(_video_title(video), 70),
+                ]
+            )
+        lines = [
+            f"# Recent uploads ({len(videos)} shown)",
+            table(
+                ["ID", "Published", "Privacy", "Duration", "Views", "Likes", "Comments", "Title"],
+                rows,
+            ),
+        ]
+        if next_token:
+            lines.append(f"\nNext page token: `{next_token}`")
+        lines.append("\nCall `youtube_get_video` with an ID for full metadata.")
+        return "\n".join(lines)
+
+    @mcp.tool(annotations=READ_TOOL)
+    @guarded
+    def youtube_get_video(video_id: str, description_limit: int = 4000) -> str:
+        """Get full metadata and statistics for one video owned by the channel.
+
+        Args:
+            video_id: The 11-character YouTube video ID.
+            description_limit: Truncate the description at this many characters.
+        """
+        video_id = (video_id or "").strip()
+        if not video_id:
+            raise ToolInputError("video_id is required")
+        response = ctx.api.execute(
+            "videos.list",
+            ctx.api.youtube().videos().list(part=VIDEO_PARTS + ",localizations", id=video_id),
+            detail=video_id,
+        )
+        items = response.get("items") or []
+        if not items:
+            raise YouTubeStudioError(f"no video found with ID {video_id!r}")
+        return _summary(items[0], description_limit=max(0, min(int(description_limit), 20000)))
+
+    @mcp.tool(annotations=READ_TOOL)
+    @guarded
+    def youtube_search_channel(query: str, limit: int = 10) -> str:
+        """Search the authenticated channel's videos by title/description.
+
+        Prefer `youtube_list_videos` for browsing. This uses search.list, which
+        has a separate, small daily bucket (100 calls/day by default).
+
+        Args:
+            query: Words to find in the channel's videos.
+            limit: Maximum results (1-50, default 10).
+        """
+        query = (query or "").strip()
+        if not query:
+            raise ToolInputError("query is required")
+        limit = max(1, min(int(limit), 50))
+        items = ctx.api.find_channel_videos(query, limit)
+        if not items:
+            return f"No channel videos matched {query!r}."
+        rows = []
+        for item in items:
+            video_id = item.get("id", {}).get("videoId", "-")
+            snippet = item.get("snippet", {})
+            rows.append(
+                [
+                    video_id,
+                    str(snippet.get("publishedAt", ""))[:10],
+                    truncate(snippet.get("title"), 80),
+                    f"https://www.youtube.com/watch?v={video_id}",
+                ]
+            )
+        return (
+            f"# Search results for {query!r}\n"
+            + table(["ID", "Published", "Title", "URL"], rows)
+            + "\n\nNote: search.list uses the separate 100/day search bucket."
+        )
+
+    @mcp.tool(annotations=READ_TOOL)
+    @guarded
+    def youtube_probe_media(file_path: str) -> str:
+        """Inspect a local video file before uploading (duration, aspect, codecs).
+
+        Uses ffprobe when available and adds a Shorts hint: square or vertical
+        videos up to 3 minutes are treated as Shorts by YouTube. No API call.
+        """
+        path = validate_video_path(file_path, ctx.settings)
+        info = probe_media(path)
+        lines = [describe_media(info)]
+        if info.likely_short is True:
+            lines.append("Shorts hint: likely a Short (vertical/square and ≤ 3 minutes).")
+        elif info.likely_short is False and (
+            info.duration_seconds is not None and info.duration_seconds > 180
+        ):
+            lines.append("Shorts hint: longer than 3 minutes, so this will be a regular video.")
+        elif info.likely_short is False:
+            lines.append("Shorts hint: landscape video, so this will be a regular video.")
+        else:
+            lines.append("Shorts hint: unknown (install ffprobe for duration/aspect detection).")
+        return "\n".join(lines)
+
+    @mcp.tool(annotations=WRITE_TOOL)
+    @guarded
+    def youtube_upload_video(
+        file_path: str,
+        title: str,
+        description: str = "",
+        tags: list[str] | None = None,
+        privacy_status: str | None = None,
+        publish_at: str = "",
+        made_for_kids: bool = False,
+        category_id: str = "",
+        license: str = "",
+        embeddable: bool = True,
+        public_stats_viewable: bool = True,
+        contains_synthetic_media: bool | None = None,
+        default_language: str = "",
+        notify_subscribers: bool = True,
+        confirm_public: bool = False,
+    ) -> str:
+        """Upload a video or Short with resumable upload.
+
+        YouTube classifies Shorts automatically: upload a vertical/square file
+        up to 3 minutes and it appears in the Shorts feed. The default privacy
+        is `private`; pass confirm_public=True to publish immediately. For a
+        scheduled release, set privacy_status="private" and publish_at.
+
+        Common category IDs: 1 Film & Animation, 2 Autos & Vehicles, 10 Music,
+        15 Pets & Animals, 17 Sports, 19 Travel & Events, 20 Gaming,
+        22 People & Blogs (default), 23 Comedy, 24 Entertainment,
+        25 News & Politics, 26 Howto & Style, 27 Education, 28 Science & Tech.
+
+        Args:
+            file_path: Local video file (mp4, mov, webm, etc.).
+            title: Video title (max 100 characters).
+            description: Description (max 5,000 characters).
+            tags: Optional list of tags (total max 500 characters).
+            privacy_status: private (default), unlisted, or public.
+            publish_at: Optional ISO 8601 time with timezone, e.g. 2026-12-20T19:00:00+07:00.
+            made_for_kids: COPPA audience declaration (default False).
+            category_id: Numeric category ID (default from settings, usually 22).
+            license: youtube (standard) or creativeCommon.
+            embeddable: Allow embedding (default True).
+            public_stats_viewable: Show extended public stats (default True).
+            contains_synthetic_media: Disclose realistic altered/synthetic content.
+            default_language: BCP-47 language code, e.g. vi.
+            notify_subscribers: Notify subscribers (default True).
+            confirm_public: Required when privacy_status is public.
+        """
+        path = validate_video_path(file_path, ctx.settings)
+        privacy = _validate_privacy(privacy_status or ctx.settings.default_privacy)
+        if privacy == "public" and not confirm_public:
+            raise ToolInputError(
+                "refusing to publish publicly without confirm_public=True. Upload as private "
+                "first, or pass confirm_public=True after reviewing the metadata."
+            )
+        body = build_upload_body(
+            title=title,
+            description=description,
+            tags=tags,
+            category_id=category_id or ctx.settings.default_category_id,
+            privacy_status=privacy,
+            publish_at=publish_at,
+            made_for_kids=made_for_kids,
+            contains_synthetic_media=contains_synthetic_media,
+            license=license or None,
+            embeddable=embeddable,
+            public_stats_viewable=public_stats_viewable,
+            default_language=default_language or None,
+            default_audio_language=None,
+        )
+        info = probe_media(path)
+        response = ctx.api.upload_video(body, info, notify_subscribers=notify_subscribers)
+        video_id = str(response.get("id", ""))
+        status = response.get("status", {})
+        lines = [
+            "# Upload complete",
+            f"ID: {video_id}",
+            f"URL: {video_url(video_id)}",
+            f"Privacy: {status.get('privacyStatus', privacy)}",
+            f"Upload status: {status.get('uploadStatus', 'unknown')}",
+        ]
+        if status.get("publishAt"):
+            lines.append(f"Scheduled for: {status['publishAt']}")
+        lines.extend(["", describe_media(info)])
+        if info.likely_short is True:
+            lines.append(
+                "Shorts hint: vertical/square and ≤ 3 minutes — YouTube should treat this as a Short."
+            )
+        lines.append(
+            "\nProcessing can take a few minutes; use `youtube_get_video` to check uploadStatus. "
+            "Use `youtube_set_thumbnail` and `youtube_upload_caption` to finish the publish."
+        )
+        return "\n".join(lines)
+
+    @mcp.tool(annotations=WRITE_TOOL)
+    @guarded
+    def youtube_update_video(
+        video_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        tags: list[str] | None = None,
+        category_id: str | None = None,
+        privacy_status: str | None = None,
+        publish_at: str | None = None,
+        made_for_kids: bool | None = None,
+        license: str | None = None,
+        embeddable: bool | None = None,
+        public_stats_viewable: bool | None = None,
+        contains_synthetic_media: bool | None = None,
+        confirm_public: bool = False,
+    ) -> str:
+        """Update metadata on an existing video without clearing other fields.
+
+        Only the arguments you provide are changed; the tool reads the current
+        snippet/status and preserves the rest. Changing privacy to public needs
+        confirm_public=True. To clear tags or the description, pass an empty
+        list/string. Scheduling requires privacy_status="private".
+
+        Note: YouTube's containsSyntheticMedia is write-only and is not returned
+        by videos.list. If this video has an altered/synthetic disclosure and you
+        change any status field, pass contains_synthetic_media=True to preserve it.
+        """
+        video_id = (video_id or "").strip()
+        if not video_id:
+            raise ToolInputError("video_id is required")
+
+        requested = {
+            "title": title,
+            "description": description,
+            "tags": tags,
+            "category_id": category_id,
+            "privacy_status": privacy_status,
+            "publish_at": publish_at,
+            "made_for_kids": made_for_kids,
+            "license": license,
+            "embeddable": embeddable,
+            "public_stats_viewable": public_stats_viewable,
+            "contains_synthetic_media": contains_synthetic_media,
+        }
+        if not any(value is not None for value in requested.values()):
+            raise ToolInputError("provide at least one field to update")
+
+        current_response = ctx.api.execute(
+            "videos.list",
+            ctx.api.youtube().videos().list(part="snippet,status", id=video_id),
+            detail=video_id,
+        )
+        items = current_response.get("items") or []
+        if not items:
+            raise YouTubeStudioError(f"no video found with ID {video_id!r}")
+        current = items[0]
+        current_snippet = current.get("snippet", {})
+        current_status = current.get("status", {})
+
+        snippet = {
+            key: current_snippet[key]
+            for key in (
+                "title",
+                "description",
+                "tags",
+                "categoryId",
+                "defaultLanguage",
+                "defaultAudioLanguage",
+            )
+            if key in current_snippet
+        }
+        if title is not None:
+            if not title.strip():
+                raise ToolInputError("title cannot be empty")
+            if len(title) > 100:
+                raise ToolInputError("title exceeds 100 characters")
+            snippet["title"] = title.strip()
+        if description is not None:
+            if len(description) > 5000:
+                raise ToolInputError("description exceeds 5,000 characters")
+            snippet["description"] = description
+        if tags is not None:
+            clean_tags = [str(tag).strip() for tag in tags if str(tag).strip()]
+            if clean_tags and sum(len(tag) for tag in clean_tags) + len(clean_tags) - 1 > 500:
+                raise ToolInputError("tags exceed YouTube's 500-character limit")
+            snippet["tags"] = clean_tags
+        if category_id is not None:
+            if not str(category_id).isdigit():
+                raise ToolInputError("category_id must be numeric")
+            snippet["categoryId"] = str(category_id)
+
+        status_changes = any(
+            value is not None
+            for value in (
+                privacy_status,
+                publish_at,
+                made_for_kids,
+                license,
+                embeddable,
+                public_stats_viewable,
+                contains_synthetic_media,
+            )
+        )
+        status: dict[str, Any] = {}
+        if status_changes:
+            status = {
+                key: current_status[key]
+                for key in (
+                    "privacyStatus",
+                    "selfDeclaredMadeForKids",
+                    "license",
+                    "embeddable",
+                    "publicStatsViewable",
+                    "publishAt",
+                )
+                if key in current_status
+            }
+            if privacy_status is not None:
+                status["privacyStatus"] = _validate_privacy(privacy_status)
+            effective_privacy = status.get("privacyStatus", "private")
+            if effective_privacy == "public" and not confirm_public:
+                raise ToolInputError(
+                    "refusing to make the video public without confirm_public=True"
+                )
+            if publish_at is not None:
+                normalized = _normalize_publish_at(publish_at)
+                if normalized:
+                    if effective_privacy != "private":
+                        raise ToolInputError("scheduled videos must have privacy_status=private")
+                    status["publishAt"] = normalized
+                else:
+                    status.pop("publishAt", None)
+            if status.get("publishAt") and status.get("privacyStatus") != "private":
+                raise ToolInputError(
+                    "this video has a scheduled publish time; keep privacy_status=private "
+                    "or pass publish_at='' to clear the schedule first"
+                )
+            if made_for_kids is not None:
+                status["selfDeclaredMadeForKids"] = bool(made_for_kids)
+            if license is not None:
+                if license not in ALLOWED_LICENSES:
+                    raise ToolInputError("license must be youtube or creativeCommon")
+                status["license"] = license
+            if embeddable is not None:
+                status["embeddable"] = bool(embeddable)
+            if public_stats_viewable is not None:
+                status["publicStatsViewable"] = bool(public_stats_viewable)
+            if contains_synthetic_media is not None:
+                status["containsSyntheticMedia"] = bool(contains_synthetic_media)
+
+        parts = "snippet,status" if status_changes else "snippet"
+        body: dict[str, Any] = {"id": video_id, "snippet": snippet}
+        if status_changes:
+            body["status"] = status
+        response = ctx.api.execute(
+            "videos.update",
+            ctx.api.youtube().videos().update(part=parts, body=body),
+            detail=video_id,
+        )
+
+        changed = [name for name, value in requested.items() if value is not None]
+        lines = [
+            "# Video updated",
+            f"ID: {video_id}",
+            f"URL: {video_url(video_id)}",
+            f"Changed: {', '.join(changed)}",
+            f"Privacy: {response.get('status', {}).get('privacyStatus', '-')}",
+        ]
+        if response.get("status", {}).get("publishAt"):
+            lines.append(f"Scheduled for: {response['status']['publishAt']}")
+        return "\n".join(lines)
+
+    @mcp.tool(annotations=DESTRUCTIVE_TOOL)
+    @guarded
+    def youtube_delete_video(video_id: str, confirm: bool = False) -> str:
+        """Permanently delete a video. Requires confirm=True.
+
+        The first call without confirm returns a preview so a human/agent can
+        verify the title. YouTube Data API deletion is permanent (there is no
+        Studio trash equivalent through this API).
+        """
+        video_id = (video_id or "").strip()
+        if not video_id:
+            raise ToolInputError("video_id is required")
+        response = ctx.api.execute(
+            "videos.list",
+            ctx.api.youtube().videos().list(part="snippet,status", id=video_id),
+            detail=video_id,
+        )
+        items = response.get("items") or []
+        if not items:
+            raise YouTubeStudioError(f"no video found with ID {video_id!r}")
+        video = items[0]
+        if not confirm:
+            return (
+                f"Preview: would permanently delete {video_id} — {_video_title(video)!r} "
+                f"(privacy: {video.get('status', {}).get('privacyStatus', '-')}).\n"
+                "Call again with confirm=True to delete. This cannot be undone."
+            )
+        ctx.api.execute(
+            "videos.delete",
+            ctx.api.youtube().videos().delete(id=video_id),
+            detail=video_id,
+        )
+        return f"Deleted video {video_id} — {_video_title(video)!r}. This is permanent."
+
+    @mcp.tool(annotations=WRITE_TOOL)
+    @guarded
+    def youtube_set_thumbnail(video_id: str, image_path: str) -> str:
+        """Set a custom thumbnail (JPG/PNG, max 2 MiB, 1280x720 recommended).
+
+        The channel must be verified for custom thumbnails. Changes can take a
+        few minutes to appear on YouTube.
+        """
+        video_id = (video_id or "").strip()
+        if not video_id:
+            raise ToolInputError("video_id is required")
+        path = validate_thumbnail_path(image_path, ctx.settings)
+        media = MediaFileUpload(
+            str(path), mimetype="image/jpeg" if path.suffix.lower() != ".png" else "image/png"
+        )
+        response = ctx.api.execute(
+            "thumbnails.set",
+            ctx.api.youtube().thumbnails().set(videoId=video_id, media_body=media),
+            detail=video_id,
+        )
+        items = response.get("items") or []
+        lines = [
+            f"Thumbnail set for {video_id} — {video_url(video_id)}",
+            f"Source: {path} ({path.stat().st_size / 1024:.0f} KiB)",
+        ]
+        if items:
+            lines.append(f"Default thumbnail URL: {items[0].get('url', '-')}")
+        lines.append("Propagation can take a few minutes.")
+        return "\n".join(lines)

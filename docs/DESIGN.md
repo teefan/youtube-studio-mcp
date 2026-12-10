@@ -1,0 +1,379 @@
+# Design — youtube-studio-mcp
+
+Status: **v0.1 scaffold, core tools working**. This document covers what the
+project is, what it deliberately is not, and how the pieces fit before the tool
+surface grows.
+
+## 1. Problem
+
+The user wants an LLM to help run a YouTube channel the way YouTube Studio does:
+read analytics, upload videos/Shorts, edit metadata, set thumbnails, manage
+captions/comments/playlists, and hand back a clear picture of what happened.
+
+There is no public "YouTube Studio API". Studio is a web application over
+private endpoints, and automating those endpoints is brittle and likely against
+the YouTube Terms of Service. Google instead publishes several official APIs
+that together cover most Studio workflows. This project is a **safe, LLM-shaped
+facade over those official APIs**.
+
+## 2. Goals and non-goals
+
+### Goals
+
+- Cover the common daily channel-operator loop:
+  upload → thumbnail → captions → schedule/publish → comments → analytics.
+- Make tools self-describing and safe for an LLM to chain without guessing IDs
+  or accidentally publishing/deleting.
+- Work in OpenCode, Claude Desktop, Cursor, or any MCP client over stdio or
+  streamable HTTP.
+- Keep OAuth, quota, and error handling out of the LLM's context except for
+  actionable summaries.
+- Prefer one clean tool per user intent over one tool per REST endpoint.
+
+### Non-goals
+
+- Scraping or reverse-engineering YouTube Studio's private API.
+- Bypassing quotas, upload limits, verification, or monetization eligibility.
+- A web UI or multi-user SaaS (v0.1 is a local, single-operator server).
+- Content ID / CMS partner workflows.
+- Storing channel analytics in a warehouse (a future phase may add caching).
+- Replacing a human's final review before publishing.
+
+## 3. Capability map
+
+| Studio capability | Official API | v0.1 |
+| --- | --- | --- |
+| Channel identity and public stats | Data API `channels.list` | ✅ |
+| Dashboard totals, daily trend, top videos, traffic | Analytics `reports.query` | ✅ |
+| Per-video analytics and retention | Analytics `reports.query` | ✅ |
+| Revenue (monetized channels) | Analytics monetary metrics | ✅ via custom query / optional report |
+| List/search own videos | Data `playlistItems.list`, `search.list` | ✅ |
+| Upload video or Short | Data `videos.insert` | ✅ |
+| Schedule a publish | Data `videos.update` / `videos.insert` (`publishAt`) | ✅ |
+| Edit metadata | Data `videos.update` | ✅ read-modify-write patch |
+| Custom thumbnail | Data `thumbnails.set` | ✅ |
+| Captions/subtitles | Data `captions.*` | ✅ list/upload/download |
+| Comments/replies/moderation | Data `commentThreads.*`, `comments.*` | ✅ |
+| Playlists | Data `playlists.*`, `playlistItems.*` | ✅ |
+| Quota visibility | Google does not expose it | ⚠️ local estimate |
+| Channel banner/watermark | Data `channelBanners.insert`, `watermarks.*` | ❌ phase 3 |
+| Live streaming | Live Streaming API | ❌ phase 2 |
+| Bulk daily reports | Reporting API | ❌ phase 2 |
+| Video localizations | Data `videos.update` / `localizations` | ❌ phase 2 |
+| A/B thumbnail tests | Studio-only | ❌ impossible officially |
+| Community posts | No public create API | ❌ impossible officially |
+| Monetization/ad settings | Studio-only | ❌ impossible officially |
+| Memberships / Super Thanks | No public management API | ❌ impossible officially |
+| Copyright/Content ID | Partner-only | ❌ out of scope |
+| Video editor / audio library | Studio-only | ❌ impossible officially |
+
+Where an official API does not exist, the correct product answer is "do it
+manually in Studio", not "automate the private endpoint."
+
+## 4. Architecture
+
+```text
+MCP client (OpenCode / Claude / Cursor)
+            │  stdio or streamable HTTP
+            ▼
+   mcp_server.build_server()
+            │
+            ├── tools/account.py      identity + auth status
+            ├── tools/analytics.py    channel/video/custom reports
+            ├── tools/videos.py       list/get/upload/update/delete/thumb
+            ├── tools/comments.py     list/reply/moderate/delete
+            ├── tools/playlists.py    list/create/add/remove
+            ├── tools/captions.py     list/upload/download
+            └── tools/diagnostics.py  local quota ledger
+            │
+            ▼
+   AppContext(settings, ledger, ApiClient)
+            │
+            ├── auth.py               OAuth refresh, token persistence
+            ├── api/client.py         googleapiclient services + retries
+            ├── media.py              ffprobe + path validation
+            └── quota.py              SQLite call ledger
+            │
+            ▼
+ YouTube Data API v3 · YouTube Analytics API v2
+```
+
+Why a thin `ApiClient` instead of one wrapper class per resource?
+
+- The Google client already models resources; duplicating it adds drift.
+- Tools need cross-resource chains (e.g. top-video analytics → titles).
+- A single `execute()` choke point is where quota recording, read-only
+  enforcement, and HTTP-error translation live.
+
+## 5. Authentication and scopes
+
+### Flow
+
+- OAuth 2.0 **installed app** flow with a loopback callback.
+- Each channel is assigned an **account alias**. Tokens live at
+  `~/.local/state/youtube-studio-mcp/accounts/<alias>/token.json`, mode 600,
+  parent directories mode 700. The legacy `state_dir/token.json` is still read
+  when no alias is configured; `ytstudio accounts --adopt <alias>` migrates it.
+- One MCP server process handles one alias. The account is fixed at process
+  start (`YTSTUDIO_ACCOUNT` or `--account`), which prevents an LLM from silently
+  switching channels between an upload and its thumbnail.
+- Re-authorizing the **same** alias is hot-reloaded: `ApiClient` watches the
+  token file signature and rebuilds its Google clients when the file changes.
+  Changing the alias/env requires a client restart.
+- Default scope profile `manage`:
+  - `youtube.force-ssl` — videos, comments, captions, playlists, thumbnails
+  - `yt-analytics.readonly` — analytics
+  - `yt-analytics-monetary.readonly` — revenue metrics
+- Refresh happens lazily on first API use; the refreshed token is atomically
+  rewritten.
+- No secrets are ever logged; `youtube_auth_status` reports paths, scopes, and
+  expiry only.
+
+### Why profiles instead of per-tool scopes
+
+Google's consent screen is opaque and per-tool incremental authorization is
+confusing. Three profiles cover the real deployments:
+
+- `read` — analytics/reporting agents that must not be able to write.
+- `upload` — minimal upload automation (can upload and set thumbnails).
+- `manage` — full operator (default).
+
+`YTSTUDIO_READ_ONLY=1` is a second, local enforcement layer independent of the
+token's scopes. It refuses any API method whose quota cost is a write (50 units)
+or `videos.insert`, even if the tool is invoked.
+
+### Testing-mode token lifetime
+
+If the OAuth consent screen is in *Testing*, Google expires refresh tokens after
+7 days. This is a Google policy, not a server bug. Options:
+
+1. Re-run `ytstudio auth` weekly (simplest for personal use).
+2. Publish the app (sensitive-scope verification may be required).
+3. Use an Internal app in a Google Workspace organization.
+
+## 6. Tool surface and semantics
+
+v0.1 registers 25 tools. Design rules:
+
+- **One intent per tool.** `youtube_upload_video` handles both videos and
+  Shorts because YouTube's API does the same; the file's duration/aspect decides
+  the feed, not a parameter.
+- **Read tools are cheap and composable.** Uploads are listed via the uploads
+  playlist, not `search.list`, so routine browsing does not burn the 100/day
+  search bucket.
+- **Writes are explicit.** Uploads default private, public changes require
+  `confirm_public=True`, deletion requires `confirm=True`.
+- **Patch, don't replace.** `videos.update` is dangerous because omitted fields
+  reset; `youtube_update_video` reads the current resource, preserves writable
+  fields, and only includes the `status` part when status changes.
+- **Return text an LLM can use.** Markdown tables with IDs/URLs; descriptions
+  truncated with an explicit marker; errors begin with `ERROR:` and include a
+  hint.
+
+Tool annotations use MCP `readOnlyHint`/`destructiveHint` so hosts can warn or
+gate calls. `guarded()` converts expected failures into readable tool output
+instead of raw tracebacks.
+
+### Upload semantics
+
+- YouTube's API defaults `privacyStatus` to `public` when omitted — a footgun.
+  The server always sets it, defaulting to `private`.
+- Resumable upload, 8 MiB chunks, progress logged to stderr every ~10%.
+- `status.uploadStatus` is returned immediately; processing can take minutes.
+  The LLM is told to poll `youtube_get_video`, not to block the upload call.
+- Shorts are not an API flag. Square/vertical files up to 3 minutes are treated
+  as Shorts by YouTube. `youtube_probe_media` gives a pre-upload hint; the
+  upload result repeats it.
+- Scheduling uses `publishAt` with `privacyStatus=private`; timezone is required
+  and normalized to UTC.
+- Altered/synthetic content disclosure is supported via
+  `contains_synthetic_media` (the API's write-only `status.containsSyntheticMedia`).
+
+### Analytics semantics
+
+- Channel ID is `MINE`; no extra channel lookup per query.
+- Default period is the last 28 **complete** days (ending yesterday), because
+  today is partial and the API lags 48–72 hours.
+- `youtube_channel_report` performs four calls (totals, daily, traffic, top
+  videos) plus one `videos.list` for titles. Each Analytics call has its own
+  quota; the ledger counts calls, not Data API units.
+- Retention is optional and failure-tolerant: some Shorts/low-view videos have
+  no retention data.
+- Revenue is opt-in and failure-tolerant: it needs a monetized channel and the
+  monetary scope.
+
+## 7. Data storage
+
+| Path | Contents | Permissions |
+| --- | --- | --- |
+| `$XDG_CONFIG_HOME/youtube-studio-mcp/client_secret.json` | OAuth desktop client | user-managed, 600 recommended |
+| `$XDG_STATE_HOME/youtube-studio-mcp/accounts/<alias>/token.json` | access + refresh token for one channel | 600 |
+| `$XDG_STATE_HOME/youtube-studio-mcp/accounts/<alias>/quota.db` | local API call ledger for that alias | user default |
+| `$XDG_STATE_HOME/youtube-studio-mcp/accounts/<alias>/exports/` | downloaded captions | 700 dir |
+| `$XDG_STATE_HOME/youtube-studio-mcp/token.json` | legacy single-account token (optional) | 600 |
+
+The token and ledger are machine-local. There is no database of channel
+content; YouTube remains the source of truth. This keeps personal data and
+content licensing surface small. Changing an alias only changes which token is
+loaded; it does not copy or cache channel content.
+
+## 8. Quota and rate limits
+
+Current public model (verify against Google's docs before relying on exact
+numbers):
+
+- reads: 1 unit
+- writes: 50 units
+- `search.list`: separate 100/day bucket
+- `videos.insert`: separate 100/day bucket
+- everything else: 10,000 units/day
+
+The ledger records `(timestamp, bucket, method, units, detail)` before each
+call. `youtube_quota_usage` shows today's usage since midnight
+`America/Los_Angeles`. Limitations:
+
+- One ledger per account alias, but YouTube quota belongs to the **Google Cloud
+  project**, not the channel. All aliases and other tools using the same OAuth
+  client share the project quota; sum the ledgers for a rough total.
+- Not machine-wide; other machines and tools are invisible.
+- Retries may be counted once even if Google counted multiple attempts.
+- Google does not expose remaining quota, so "remaining" is an estimate.
+
+Design choice: the ledger is advisory, never blocks calls. Blocking would be
+wrong because the ledger cannot see other consumers of the same project quota.
+
+## 9. Error model
+
+`googleapiclient.errors.HttpError` is parsed for `status`, `reason`, and
+`message`, then translated with hints:
+
+| Reason | Hint |
+| --- | --- |
+| `quotaExceeded` | resets midnight PT; prefer uploads playlist over search |
+| `uploadLimitExceeded` | daily channel upload limit |
+| `forbidden` / `insufficientPermissions` | ownership or missing `manage` scope |
+| `invalidCredentials` / `authError` | re-run auth |
+| `commentsDisabled` | video has comments off |
+| `processingFailure` | codec/container issue |
+| `rateLimitExceeded` / 5xx | retry with backoff (client already retries) |
+
+Tool-level validation (`ToolInputError`) happens before any API call for things
+like privacy values, dates, file size/extension, comment ID lists, and missing
+required fields.
+
+## 10. Transports and concurrency
+
+- **stdio** is the default and recommended path for desktop clients. It is a
+  single local process; stdout is reserved for JSON-RPC, logs go to stderr.
+- **One process per account.** The alias is fixed by the process environment, so
+  an LLM cannot switch channels mid-task. Token files and ledgers are isolated,
+  but all aliases using the same OAuth client share the project's YouTube quota.
+- **streamable HTTP** is available for remote/shared clients, but v0.1 has no
+  MCP-level auth. Bind to loopback or front it with an authenticated proxy.
+- The MCP SDK invokes synchronous tools in worker threads. `googleapiclient`
+  service objects are created once and shared; this is fine for a single
+  operator, but not designed for high-concurrency multi-tenant use. A future
+  version can build a service per thread or serialize API access if needed.
+- Token refresh is protected by a process-wide lock and atomic file replace.
+
+## 11. Security / threat model
+
+Assumptions:
+
+- The MCP client and server run as the same local user.
+- Local files reachable by that user are potentially uploadable unless
+  `YTSTUDIO_ALLOWED_MEDIA_ROOTS` is set.
+- Prompt injection can convince an LLM to call write/destructive tools.
+
+Mitigations:
+
+- Private-by-default uploads; `confirm_public` gate.
+- Preview + `confirm=True` for permanent deletion.
+- Destructive/read-only annotations for hosts that enforce them.
+- `YTSTUDIO_READ_ONLY=1` local write ban.
+- Media path allowlist; caption downloads confined to the state export dir.
+- Tokens never printed; client secrets never read into tool output.
+- No arbitrary shell execution from tool arguments (ffprobe is a fixed argv).
+
+Residual risks:
+
+- A user who explicitly sets `confirm_public=True` or `confirm=True` can still
+  publish/delete through a confused agent. The server cannot infer intent.
+- A local attacker with the same UID can read the token file. File permissions
+  and full-disk encryption are the boundary.
+- Streamable HTTP without a proxy exposes an unauthenticated MCP endpoint.
+
+## 12. Testing strategy
+
+- Unit tests for pure logic: config env parsing, scope profiles, token file
+  permissions, upload body construction, publish-at normalization, date-range
+  resolution, analytics table formatting, quota mapping/ledger, media path
+  validation, Shorts heuristics, tool registry/annotations.
+- No live API calls in tests. `pytest` and `ruff` run in CI-less local mode.
+- A manual smoke path:
+  1. `ytstudio doctor`
+  2. MCP client → `youtube_account_summary`
+  3. `youtube_channel_report`
+  4. `youtube_probe_media` → `youtube_upload_video` (private)
+  5. `youtube_set_thumbnail`, `youtube_upload_caption`
+  6. `youtube_update_video` (description only) → verify untouched status
+  7. `youtube_quota_usage`
+
+## 13. Roadmap
+
+### Phase 1 — foundation (this scaffold)
+
+- OAuth, token refresh, scope profiles, read-only mode
+- Multi-account aliases with per-account token files, quota ledgers, and exports
+- Channel/analytics reports, video list/get/upload/update/delete, thumbnail
+- Comments list/reply/moderate/delete
+- Playlists, captions, quota ledger
+- stdio + streamable HTTP, CLI, tests, docs
+
+### Phase 2 — operational depth
+
+- YouTube Reporting API: schedule/download bulk channel and video reports
+- Live Streaming API: list/create broadcasts and streams
+- Video localizations (multi-language titles/descriptions)
+- Channel branding: banner and watermark
+- Bulk metadata updates from CSV with a dry-run preview
+- Upload queue with resume across restarts (persist upload session URIs)
+- Analytics caching in SQLite with incremental sync and "what changed" reports
+- Comment sentiment/topic summaries (local/LLM-side, not an API)
+
+### Phase 3 — agent workflows
+
+- Scheduled recurring "weekly channel review" prompt/resource
+- Anomaly detection (views/watch-time drops, retention cliffs)
+- Hosted mode: authenticated streamable HTTP, per-user tokens, audit log
+- Optional web dashboard for reviewing pending agent actions
+
+### Explicitly out of scope
+
+- Private Studio endpoint automation / browser automation as a workaround for
+  missing APIs. This is a policy and reliability decision.
+- Content ID/CMS partner tooling.
+- Monetization, ad, membership, and community-post management (no public APIs).
+
+## 14. Open questions
+
+1. **Tool visibility in read-only mode.** v0.1 keeps write tools registered but
+   refuses calls. Hiding them at registration time is cleaner for some hosts but
+   requires splitting each module into read/write registration functions.
+2. **Upload resumability.** A process restart loses the resumable session URI.
+   Persisting it would help large uploads on flaky links.
+3. **Quota blocking.** Should the server warn/stop before the search/upload
+   buckets are exhausted, knowing the ledger is incomplete? Probably warn, not
+   block.
+4. **Analytics caching.** Re-querying every report is quota-cheap but repetitive.
+   A local cache with a TTL could make daily summaries faster and enable
+   week-over-week comparisons.
+5. **OAuth verification.** For personal use, Testing is fine but re-auth is
+   weekly. Document the operational trade-off clearly (done in README).
+6. **Upload defaults.** `made_for_kids=False` is a legal declaration. Should the
+   tool force an explicit choice instead of defaulting? Current default is
+   practical but should be revisited before public distribution.
+7. **Account switching UX.** One server per alias is safe but duplicates the tool
+   list in the client. A future host-side account picker or MCP session-scoped
+   account selector could reduce context cost without allowing cross-channel
+   mistakes.
