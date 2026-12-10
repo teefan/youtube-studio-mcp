@@ -21,6 +21,7 @@ from youtube_studio_mcp.formatting import (
 from youtube_studio_mcp.languages import normalize_language_code
 from youtube_studio_mcp.mcp_context import AppContext
 from youtube_studio_mcp.media import (
+    MediaInfo,
     describe_media,
     probe_media,
     validate_thumbnail_path,
@@ -51,6 +52,27 @@ def _normalize_publish_at(value: str | None) -> str | None:
         ) from exc
     if parsed.tzinfo is None:
         raise ToolInputError("publish_at must include a timezone offset")
+    return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _normalize_recording_date(value: str | None) -> str | None:
+    """Normalize a recording date to YouTube's RFC 3339 UTC form."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        if len(value) == 10:
+            parsed = datetime.fromisoformat(value + "T00:00:00+00:00")
+        else:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ToolInputError(
+            "recording_date must be ISO 8601, for example 2026-10-15 or 2026-10-15T14:30:00+07:00"
+        ) from exc
+    if parsed.tzinfo is None:
+        raise ToolInputError(
+            "recording_date must include a timezone offset unless it is a date-only value"
+        )
     return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
@@ -160,6 +182,7 @@ def build_upload_body(
     default_language: str | None,
     default_audio_language: str | None,
     localizations: dict[str, dict[str, str]] | None = None,
+    recording_date: str | None = None,
 ) -> dict[str, Any]:
     title = (title or "").strip()
     if not title:
@@ -227,6 +250,9 @@ def build_upload_body(
     body: dict[str, Any] = {"snippet": snippet, "status": status}
     if clean_localizations:
         body["localizations"] = clean_localizations
+    normalized_recording = _normalize_recording_date(recording_date)
+    if normalized_recording:
+        body["recordingDetails"] = {"recordingDate": normalized_recording}
     return body
 
 
@@ -264,6 +290,9 @@ def _summary(video: dict, *, description_limit: int = 4000) -> str:
         lines.append(f"Upload failure: {status['failureReason']}")
     if status.get("rejectionReason"):
         lines.append(f"Rejection reason: {status['rejectionReason']}")
+    recording = video.get("recordingDetails") or {}
+    if recording.get("recordingDate"):
+        lines.append(f"Recording date: {recording['recordingDate']}")
     if status.get("license"):
         lines.append(f"License: {status['license']}")
     if snippet.get("tags"):
@@ -282,6 +311,36 @@ def _summary(video: dict, *, description_limit: int = 4000) -> str:
         if len(description) > description_limit:
             description = description[:description_limit].rstrip() + "\n… (truncated)"
         lines.extend(["", "## Description", description])
+    return "\n".join(lines)
+
+
+def format_upload_result(response: dict, info: MediaInfo, privacy: str) -> str:
+    """Render the upload response used by both sync and background jobs."""
+    video_id = str(response.get("id", ""))
+    status = response.get("status", {})
+    lines = [
+        "# Upload complete",
+        f"ID: {video_id}",
+        f"URL: {video_url(video_id)}",
+        f"Privacy: {status.get('privacyStatus', privacy)}",
+        f"Upload status: {status.get('uploadStatus', 'unknown')}",
+    ]
+    if status.get("publishAt"):
+        lines.append(f"Scheduled for: {status['publishAt']}")
+    if status.get("failureReason"):
+        lines.append(f"Upload failure: {status['failureReason']}")
+    if status.get("rejectionReason"):
+        lines.append(f"Rejection reason: {status['rejectionReason']}")
+    lines.extend(["", describe_media(info)])
+    if info.likely_short is True:
+        lines.append(
+            "Shorts hint: vertical/square and ≤ 3 minutes — YouTube should treat this as a Short."
+        )
+    lines.append(
+        "\nProcessing can take a few minutes; use `youtube_get_video` to check processing "
+        "status. Use `youtube_set_thumbnail` and `youtube_upload_captions` to finish the "
+        "publish."
+    )
     return "\n".join(lines)
 
 
@@ -347,7 +406,10 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             "videos.list",
             ctx.api.youtube()
             .videos()
-            .list(part=VIDEO_PARTS + ",localizations,processingDetails", id=video_id),
+            .list(
+                part=VIDEO_PARTS + ",localizations,processingDetails,recordingDetails",
+                id=video_id,
+            ),
             detail=video_id,
         )
         items = response.get("items") or []
@@ -433,6 +495,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         default_language: str = "",
         default_audio_language: str = "",
         localizations: dict[str, dict[str, str]] | None = None,
+        recording_date: str = "",
+        background: bool = False,
         notify_subscribers: bool = True,
         confirm_public: bool = False,
     ) -> str:
@@ -468,6 +532,10 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             localizations: Optional map of language code to {"title": ...,
                 "description": ...} for translated metadata, e.g.
                 {"en": {"title": "...", "description": "..."}}.
+            recording_date: Optional ISO 8601 shoot date/time, e.g. 2026-10-15
+                or 2026-10-15T14:30:00+07:00.
+            background: Run the upload in a background job and return a job ID.
+                Use this for large 4K masters; poll with `youtube_upload_status`.
             notify_subscribers: Notify subscribers (default True).
             confirm_public: Required when privacy_status is public.
         """
@@ -498,34 +566,88 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             default_language=default_language or None,
             default_audio_language=default_audio_language or None,
             localizations=localizations,
+            recording_date=recording_date or None,
         )
         info = probe_media(path)
-        response = ctx.api.upload_video(body, info, notify_subscribers=notify_subscribers)
-        video_id = str(response.get("id", ""))
-        status = response.get("status", {})
-        lines = [
-            "# Upload complete",
-            f"ID: {video_id}",
-            f"URL: {video_url(video_id)}",
-            f"Privacy: {status.get('privacyStatus', privacy)}",
-            f"Upload status: {status.get('uploadStatus', 'unknown')}",
-        ]
-        if status.get("publishAt"):
-            lines.append(f"Scheduled for: {status['publishAt']}")
-        if status.get("failureReason"):
-            lines.append(f"Upload failure: {status['failureReason']}")
-        if status.get("rejectionReason"):
-            lines.append(f"Rejection reason: {status['rejectionReason']}")
-        lines.extend(["", describe_media(info)])
-        if info.likely_short is True:
-            lines.append(
-                "Shorts hint: vertical/square and ≤ 3 minutes — YouTube should treat this as a Short."
+        if background:
+            job_id = ctx.uploads.start(
+                label=f"{path.name} — {body['snippet']['title']}",
+                work=lambda progress: format_upload_result(
+                    ctx.api.upload_video(
+                        body,
+                        info,
+                        notify_subscribers=notify_subscribers,
+                        progress_callback=progress,
+                    ),
+                    info,
+                    privacy,
+                ),
             )
-        lines.append(
-            "\nProcessing can take a few minutes; use `youtube_get_video` to check uploadStatus. "
-            "Use `youtube_set_thumbnail` and `youtube_upload_caption` to finish the publish."
+            return (
+                "# Upload started\n"
+                f"Job: `{job_id}`\n"
+                f"File: {path} ({info.size_bytes / 1024**2:.1f} MiB)\n"
+                f"Privacy: {privacy}\n"
+                "The upload is running in the background; poll "
+                f"`youtube_upload_status` with job_id={job_id!r}. "
+                "The server process must stay running."
+            )
+        response = ctx.api.upload_video(body, info, notify_subscribers=notify_subscribers)
+        return format_upload_result(response, info, privacy)
+
+    @mcp.tool(annotations=READ_TOOL)
+    @guarded
+    def youtube_upload_status(job_id: str = "") -> str:
+        """Check a background upload job started with background=True.
+
+        Args:
+            job_id: Job ID returned by `youtube_upload_video`; omit to list
+                recent jobs in this server process.
+
+        Jobs are process-local. Transient network failures are handled by the
+        resumable upload, but restarting the MCP server loses the job. The
+        completed result includes the video ID and next publishing steps.
+        """
+        job_id = (job_id or "").strip()
+        if job_id:
+            job = ctx.uploads.get(job_id)
+            if job is None:
+                raise ToolInputError(f"no background upload job with ID {job_id!r}")
+            lines = [
+                f"# Upload job `{job.id}`",
+                f"Status: {job.status}",
+                f"Progress: {job.progress}%",
+                f"File: {job.label}",
+                f"Started: {job.created_at:%Y-%m-%d %H:%M UTC}",
+            ]
+            if job.finished_at:
+                lines.append(f"Finished: {job.finished_at:%Y-%m-%d %H:%M UTC}")
+            if job.status == "succeeded":
+                lines.extend(["", job.result])
+            elif job.status == "failed":
+                lines.append(f"\nERROR: {job.error}")
+            else:
+                lines.append("\nUpload is still running; poll again in a few seconds.")
+            return "\n".join(lines)
+
+        jobs = ctx.uploads.list_recent()
+        if not jobs:
+            return "No background upload jobs in this server process."
+        rows = [
+            [
+                job.id,
+                job.status,
+                f"{job.progress}%",
+                truncate(job.label, 55),
+                f"{job.created_at:%Y-%m-%d %H:%M}",
+            ]
+            for job in jobs
+        ]
+        return (
+            "# Background upload jobs\n"
+            + table(["Job", "Status", "Progress", "File", "Created"], rows)
+            + "\n\nPoll one with `youtube_upload_status(job_id=...)`."
         )
-        return "\n".join(lines)
 
     @mcp.tool(annotations=WRITE_TOOL)
     @guarded
@@ -537,6 +659,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         category_id: str | None = None,
         default_language: str | None = None,
         default_audio_language: str | None = None,
+        recording_date: str | None = None,
         privacy_status: str | None = None,
         publish_at: str | None = None,
         made_for_kids: bool | None = None,
@@ -554,7 +677,8 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         list/string. Scheduling requires privacy_status="private".
 
         Use default_language to set the primary metadata language before adding
-        translations with `youtube_set_localizations`.
+        translations with `youtube_set_localizations`. Use recording_date to set
+        the shoot date (ISO 8601; date-only values become UTC midnight).
 
         Note: YouTube's containsSyntheticMedia is write-only and is not returned
         by videos.list. Whenever you change any status field, you must pass
@@ -572,6 +696,7 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
             "category_id": category_id,
             "default_language": default_language,
             "default_audio_language": default_audio_language,
+            "recording_date": recording_date,
             "privacy_status": privacy_status,
             "publish_at": publish_at,
             "made_for_kids": made_for_kids,
@@ -582,6 +707,13 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         }
         if not any(value is not None for value in requested.values()):
             raise ToolInputError("provide at least one field to update")
+        normalized_recording = None
+        if recording_date is not None:
+            normalized_recording = _normalize_recording_date(recording_date)
+            if not normalized_recording:
+                raise ToolInputError(
+                    "recording_date cannot be empty; omit it to leave the existing value"
+                )
 
         current_response = ctx.api.execute(
             "videos.list",
@@ -698,6 +830,9 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         body: dict[str, Any] = {"id": video_id, "snippet": snippet}
         if status_changes:
             body["status"] = status
+        if normalized_recording:
+            body["recordingDetails"] = {"recordingDate": normalized_recording}
+            parts += ",recordingDetails"
         response = ctx.api.execute(
             "videos.update",
             ctx.api.youtube().videos().update(part=parts, body=body),

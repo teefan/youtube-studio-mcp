@@ -23,10 +23,12 @@ Early `0.1.0` scaffold, already usable end-to-end over MCP stdio:
 
 - OAuth desktop flow with mode-600 token storage
 - multi-account aliases, one MCP server per channel
-- 32 MCP tools with read/write/destructive annotations
+- 34 MCP tools with read/write/destructive annotations
 - resumable uploads with a private-by-default safety rule
 - trilingual localizations and batch caption upload
-- channel/video analytics, comments, playlist series operations, captions
+- background 4K upload jobs and a local publish-package validator
+- channel/video analytics with Shorts-feed breakdowns and period comparisons
+- comments, playlist series operations, captions
 - local quota ledger and `doctor` CLI
 
 As with any code that can publish or delete, review the tool list and start in
@@ -205,8 +207,8 @@ it behind an authenticated reverse proxy.
 | --- | --- | --- |
 | `youtube_auth_status` | R | Local client-secret/token/scope diagnostics; no API call |
 | `youtube_account_summary` | R | Channel ID, handle, subscribers, total views, uploads playlist |
-| `youtube_channel_report` | R | Studio-style totals, daily trend, top videos, traffic sources, optional revenue |
-| `youtube_video_report` | R | Per-video totals, daily trend, traffic sources, retention |
+| `youtube_channel_report` | R | Studio-style totals, daily trend, top videos, traffic sources, Shorts/watch playback locations, previous-period comparison, optional revenue |
+| `youtube_video_report` | R | Per-video totals, daily trend, traffic sources, retention, Shorts/watch playback locations |
 | `youtube_analytics_query` | R | Arbitrary Analytics API metrics/dimensions/filters/dates |
 
 ### Videos and Shorts
@@ -217,8 +219,10 @@ it behind an authenticated reverse proxy.
 | `youtube_get_video` | R | Full snippet, statistics, status, thumbnails, localizations, processing/failure details |
 | `youtube_search_channel` | R | Search your channel's videos (uses the scarce search bucket) |
 | `youtube_probe_media` | R | ffprobe facts + Shorts hint before uploading |
-| `youtube_upload_video` | W | Resumable upload; videos and Shorts; private by default; scheduling; trilingual localizations; requires explicit `made_for_kids` |
-| `youtube_update_video` | W | Patch metadata without clearing untouched fields; set default/audio language |
+| `youtube_validate_publish_package` | R | Local preflight for titles, chapters, thumbnail aspects, captions and localizations |
+| `youtube_upload_video` | W | Resumable upload; videos and Shorts; private by default; scheduling; localizations; recording date; `background=True` for 4K jobs; requires explicit `made_for_kids` |
+| `youtube_upload_status` | R | Progress/result for background upload jobs; jobs are process-local |
+| `youtube_update_video` | W | Patch metadata without clearing untouched fields; default/audio language; recording date |
 | `youtube_set_localizations` | W | Add/merge translated titles and descriptions without dropping other languages |
 | `youtube_set_thumbnail` | W | Set a custom thumbnail (JPG/PNG, ≤2 MiB); refuses while the video is processing |
 | `youtube_delete_video` | D | Permanent deletion, preview unless `confirm=True` |
@@ -386,7 +390,10 @@ uv run ytstudio mcp --account ALIAS [--transport stdio|streamable-http] [--host 
 - `uploadLimitExceeded` → channel hit the daily upload limit.
 - Thumbnail rejected → channel not verified, or image is not 16:9/≤2 MiB.
 - Analytics empty → 48–72h lag, low-volume threshold, or wrong date range.
-- Captions `403` → video not owned by the authenticated channel.
+- Captions `403` → video not owned by the authenticated channel, or the token
+  lacks the `manage`/`youtube.force-ssl` scope.
+- Background upload missing after restart → jobs are process-local; re-run the
+  upload. Use `background=True` and `youtube_upload_status` for long 4K masters.
 - Headless auth → `--no-browser --port 8765` plus an SSH tunnel.
 
 ## Development
@@ -406,9 +413,10 @@ src/youtube_studio_mcp/
   languages.py       BCP-47 validation + caption filename inference
   media.py           ffprobe inspection and upload path validation
   quota.py           local quota ledger
+  uploads.py         in-process background upload jobs
   api/client.py      Data/Analytics clients, resumable upload, error mapping
-  tools/*.py         MCP tool groups (account, videos, analytics, comments,
-                     playlists, captions, diagnostics)
+  tools/*.py         MCP tool groups (account, videos, validation, analytics,
+                     comments, playlists, captions, diagnostics)
   mcp_server.py      server assembly + stdio/streamable HTTP
   cli.py             auth/status/doctor/quota/mcp commands
 ```

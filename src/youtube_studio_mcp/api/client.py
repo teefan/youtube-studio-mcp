@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from googleapiclient.discovery import build
@@ -156,8 +156,9 @@ class ApiClient:
         media: MediaInfo,
         *,
         notify_subscribers: bool = True,
+        progress_callback: Callable[[int], None] | None = None,
     ) -> dict[str, Any]:
-        """Resumable videos.insert with progress logged to stderr."""
+        """Resumable videos.insert with progress logged and optionally reported."""
         self._check_read_only("videos.insert")
         media_body = MediaFileUpload(
             str(media.path),
@@ -168,6 +169,8 @@ class ApiClient:
         parts = "snippet,status"
         if body.get("localizations"):
             parts += ",localizations"
+        if body.get("recordingDetails"):
+            parts += ",recordingDetails"
         request = (
             self.youtube()
             .videos()
@@ -198,6 +201,11 @@ class ApiClient:
 
             if status is not None:
                 progress = int(status.progress() * 100)
+                if progress_callback is not None:
+                    try:
+                        progress_callback(progress)
+                    except Exception:  # noqa: BLE001 - progress must not break the upload
+                        logger.exception("upload progress callback failed")
                 if progress >= last_progress + 10 or progress == 100:
                     logger.info("upload progress: %s%%", progress)
                     last_progress = progress

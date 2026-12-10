@@ -111,6 +111,50 @@ def format_totals(response: dict[str, Any], title: str) -> str:
     return "\n".join(lines)
 
 
+def previous_period(start: date, end: date) -> tuple[date, date]:
+    """Return the same-length period immediately before [start, end]."""
+    days = (end - start).days + 1
+    previous_end = start - timedelta(days=1)
+    return previous_end - timedelta(days=days - 1), previous_end
+
+
+def format_comparison(
+    current: dict[str, Any],
+    previous: dict[str, Any],
+    title: str,
+) -> str:
+    """Render current vs previous totals with absolute and percentage change."""
+    headers = [str(column.get("name", "")) for column in current.get("columnHeaders", [])]
+    current_rows = current.get("rows") or []
+    previous_rows = previous.get("rows") or []
+    if not headers or not current_rows or not previous_rows:
+        return f"# {title}\nNo comparison data."
+    rows = []
+    for name, current_value, previous_value in zip(
+        headers, current_rows[0], previous_rows[0], strict=False
+    ):
+        try:
+            current_number = float(current_value)
+            previous_number = float(previous_value)
+        except (TypeError, ValueError):
+            change = "-"
+            percent = "-"
+        else:
+            delta = current_number - previous_number
+            change = f"{delta:+,.2f}".rstrip("0").rstrip(".")
+            percent = f"{delta / previous_number * 100:+.1f}%" if previous_number else "-"
+        rows.append(
+            [
+                name,
+                _cell(current_value),
+                _cell(previous_value),
+                change,
+                percent,
+            ]
+        )
+    return f"# {title}\n" + table(["Metric", "Current", "Previous", "Change", "%"], rows)
+
+
 def _query(ctx: AppContext, start: date, end: date, **params: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "ids": "channel==MINE",
@@ -144,8 +188,13 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
           metrics="estimatedRevenue", start_date="2026-11-01", end_date="2026-11-30"
           metrics="views", dimensions="ageGroup,gender"
           filters="video==VIDEO_ID;country==VN"
+          metrics="views", dimensions="insightPlaybackLocationType"
+          metrics="views", dimensions="insightTrafficSourceDetail",
+              filters="insightTrafficSourceType==YT_SEARCH", sort="-views"
         Common dimensions: day, video, country, deviceType, operatingSystem,
         trafficSourceType (use insightTrafficSourceType for the main source),
+        insightPlaybackLocationType (Shorts feed vs watch page),
+        insightTrafficSourceDetail (for example search terms),
         ageGroup, gender, subscriberStatus, elapsedVideoTimeRatio.
         Revenue metrics require the monetary scope and a monetized channel.
 
@@ -189,13 +238,20 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
 
     @mcp.tool(annotations=READ_TOOL)
     @guarded
-    def youtube_channel_report(days: int = 28, include_revenue: bool = False) -> str:
+    def youtube_channel_report(
+        days: int = 28,
+        include_revenue: bool = False,
+        compare_previous: bool = False,
+        include_playback_location: bool = True,
+    ) -> str:
         """Studio-style channel overview: totals, daily trend, top videos, traffic.
 
         Args:
             days: Number of complete days to cover (1-365, default 28).
             include_revenue: Add estimated revenue metrics (monetized channels
                 with the monetary analytics scope only).
+            compare_previous: Add a same-length previous-period comparison.
+            include_playback_location: Add the Shorts-feed vs watch-page breakdown.
 
         Analytics usually lags 48-72 hours; the most recent complete day is used.
         """
@@ -233,6 +289,48 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         sections = [f"# Channel report ({period})", format_totals(totals, "Totals")]
         sections.append(format_report(daily, "Daily trend", max_rows=60))
         sections.append(format_report(traffic, "Traffic sources", max_rows=10))
+        if include_playback_location:
+            try:
+                playback = _query(
+                    ctx,
+                    start,
+                    end,
+                    metrics="views,estimatedMinutesWatched",
+                    dimensions="insightPlaybackLocationType",
+                    sort="-views",
+                    maxResults=10,
+                )
+            except YouTubeStudioError as exc:
+                sections.append(f"# Playback locations\nUnavailable: {exc}")
+            else:
+                sections.append(
+                    format_report(
+                        playback,
+                        "Playback locations (Shorts feed vs watch page)",
+                        max_rows=10,
+                    )
+                )
+        if compare_previous:
+            previous_start, previous_end = previous_period(start, end)
+            try:
+                previous_totals = _query(
+                    ctx,
+                    previous_start,
+                    previous_end,
+                    metrics=CHANNEL_TOTALS_METRICS,
+                )
+            except YouTubeStudioError as exc:
+                sections.append(
+                    f"# Previous period ({previous_start} → {previous_end})\nUnavailable: {exc}"
+                )
+            else:
+                sections.append(
+                    format_comparison(
+                        totals,
+                        previous_totals,
+                        f"Previous period ({previous_start} → {previous_end})",
+                    )
+                )
 
         top_rows = top.get("rows") or []
         if top_rows:
@@ -285,12 +383,17 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
 
     @mcp.tool(annotations=READ_TOOL)
     @guarded
-    def youtube_video_report(video_id: str, days: int = 28) -> str:
+    def youtube_video_report(
+        video_id: str,
+        days: int = 28,
+        include_playback_location: bool = True,
+    ) -> str:
         """Per-video analytics: totals, daily trend, traffic sources, retention.
 
         Args:
             video_id: The YouTube video ID.
             days: Number of complete days to cover (1-365, default 28).
+            include_playback_location: Add the Shorts-feed vs watch-page breakdown.
 
         Retention data is unavailable for some Shorts and low-view videos; the
         section reports that instead of failing the whole tool.
@@ -355,6 +458,28 @@ def register(mcp: MCPServer, ctx: AppContext) -> None:
         sections.append(format_totals(totals, "Period totals"))
         sections.append(format_report(daily, "Daily trend", max_rows=60))
         sections.append(format_report(traffic, "Traffic sources", max_rows=10))
+        if include_playback_location:
+            try:
+                playback = _query(
+                    ctx,
+                    start,
+                    end,
+                    metrics="views,estimatedMinutesWatched",
+                    dimensions="insightPlaybackLocationType",
+                    filters=filter_expr,
+                    sort="-views",
+                    maxResults=10,
+                )
+            except YouTubeStudioError as exc:
+                sections.append(f"# Playback locations\nUnavailable: {exc}")
+            else:
+                sections.append(
+                    format_report(
+                        playback,
+                        "Playback locations (Shorts feed vs watch page)",
+                        max_rows=10,
+                    )
+                )
         try:
             retention = _query(
                 ctx,

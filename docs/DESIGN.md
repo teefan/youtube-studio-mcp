@@ -85,16 +85,18 @@ MCP client (OpenCode / Claude / Cursor)
             ├── tools/comments.py     list/post/reply/moderate/delete
             ├── tools/playlists.py    list/update/create/add/reorder/cover
             ├── tools/captions.py     list/upload/batch/download
+            ├── tools/validation.py   local publish-package preflight
             └── tools/diagnostics.py  local quota ledger
             │
             ▼
-   AppContext(settings, ledger, ApiClient)
+   AppContext(settings, ledger, ApiClient, uploads)
             │
             ├── auth.py               OAuth refresh, token persistence
             ├── api/client.py         googleapiclient services + retries
             ├── languages.py          BCP-47 validation + filename mapping
             ├── media.py              ffprobe + path validation
-            └── quota.py              SQLite call ledger
+            ├── quota.py              SQLite call ledger
+            └── uploads.py            in-process background upload jobs
             │
             ▼
  YouTube Data API v3 · YouTube Analytics API v2
@@ -156,7 +158,7 @@ If the OAuth consent screen is in *Testing*, Google expires refresh tokens after
 
 ## 6. Tool surface and semantics
 
-v0.1 registers 32 tools. Design rules:
+v0.1 registers 34 tools. Design rules:
 
 - **One intent per tool.** `youtube_upload_video` handles both videos and
   Shorts because YouTube's API does the same; the file's duration/aspect decides
@@ -206,6 +208,13 @@ instead of raw tracebacks.
   otherwise drop omitted languages.
 - Batch caption upload infers languages from `.vi_VN` / `.en_US` / `.zh_TW`
   filename suffixes and maps Traditional Chinese to YouTube's `zh-Hant` code.
+- Large uploads can run as an in-process background job (`background=True`)
+  and be polled with `youtube_upload_status`. The job exposes percent progress
+  and returns the normal upload result; jobs are lost on server restart.
+- `recording_date` is normalized to RFC 3339 UTC for `videos.insert/update`.
+- `youtube_validate_publish_package` performs a local preflight (title UTF-16,
+  description/tags, chapters, video duration, thumbnail aspect, caption
+  languages, localizations) without spending API quota.
 
 ### Analytics semantics
 
@@ -217,6 +226,10 @@ instead of raw tracebacks.
   quota; the ledger counts calls, not Data API units.
 - Retention is optional and failure-tolerant: some Shorts/low-view videos have
   no retention data.
+- Playback locations use `insightPlaybackLocationType`, separating the Shorts
+  feed from the watch page. The section is failure-tolerant.
+- `compare_previous` runs the same totals query for the immediately preceding
+  period and reports absolute and percentage change.
 - Revenue is opt-in and failure-tolerant: it needs a monetized channel and the
   monetary scope.
 
@@ -331,21 +344,24 @@ Residual risks:
 ## 12. Testing strategy
 
 - Unit tests for pure logic: config env parsing, scope profiles, token file
-  permissions, upload body construction, publish-at normalization, date-range
-  resolution, analytics table formatting, quota mapping/ledger, media path
-  validation, Shorts heuristics, language/caption filename mapping, localization
-  merging, playlist patch builders, tool registry/annotations.
+  permissions, upload body construction, publish-at/recording-date
+  normalization, chapter parsing, package validation, date-range and
+  previous-period resolution, analytics table/comparison formatting, quota
+  mapping/ledger, media path validation, Shorts heuristics, language/caption
+  filename mapping, localization merging, playlist patch builders, background
+  upload job state, tool registry/annotations.
 - No live API calls in tests. `pytest` and `ruff` run in GitHub Actions
   (`.github/workflows/ci.yml`) and locally.
 - A manual smoke path:
   1. `ytstudio doctor`
   2. MCP client → `youtube_account_summary`
   3. `youtube_channel_report`
-  4. `youtube_probe_media` → `youtube_upload_video` (private)
-  5. `youtube_set_thumbnail`, `youtube_upload_captions`
-  6. `youtube_update_video` (description only) → verify untouched status
-  7. `youtube_set_localizations` (en/zh-Hant) → verify other languages remain
-  8. `youtube_quota_usage`
+  4. `youtube_validate_publish_package` → `youtube_probe_media`
+  5. `youtube_upload_video` (private; try `background=True` on a large file)
+  6. `youtube_upload_status` → `youtube_set_thumbnail`, `youtube_upload_captions`
+  7. `youtube_update_video` (description only) → verify untouched status
+  8. `youtube_set_localizations` (en/zh-Hant) → verify other languages remain
+  9. `youtube_quota_usage`
 
 ## 13. Roadmap
 
@@ -365,7 +381,8 @@ Residual risks:
 - Live Streaming API: list/create broadcasts and streams
 - Channel branding: banner and watermark
 - Bulk metadata updates from CSV with a dry-run preview
-- Upload queue with resume across restarts (persist upload session URIs)
+- Cross-restart upload resume (persist resumable session URIs; in-process
+  background jobs already provide progress and survive transient HTTP errors)
 - Analytics caching in SQLite with incremental sync and "what changed" reports
 - Comment sentiment/topic summaries (local/LLM-side, not an API)
 
@@ -388,8 +405,9 @@ Residual risks:
 1. **Tool visibility in read-only mode.** v0.1 keeps write tools registered but
    refuses calls. Hiding them at registration time is cleaner for some hosts but
    requires splitting each module into read/write registration functions.
-2. **Upload resumability.** A process restart loses the resumable session URI.
-   Persisting it would help large uploads on flaky links.
+2. **Upload resumability.** Background jobs and the resumable protocol now cover
+   long uploads and transient HTTP errors, but a process restart still loses the
+   session URI. Persisting it would make 4K resume fully restart-safe.
 3. **Quota blocking.** Should the server warn/stop before the search/upload
    buckets are exhausted, knowing the ledger is incomplete? Probably warn, not
    block.

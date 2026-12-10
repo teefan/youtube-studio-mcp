@@ -16,8 +16,10 @@ from youtube_studio_mcp.languages import (
 from youtube_studio_mcp.mcp_server import build_server
 from youtube_studio_mcp.tools.analytics import (
     REPORT_TZ,
+    format_comparison,
     format_report,
     format_totals,
+    previous_period,
     resolve_period,
 )
 from youtube_studio_mcp.tools.comments import (
@@ -32,8 +34,14 @@ from youtube_studio_mcp.tools.playlists import (
     build_playlist_item_update,
     build_playlist_update,
 )
+from youtube_studio_mcp.tools.validation import (
+    parse_chapter_seconds,
+    validate_chapters,
+    validate_metadata,
+)
 from youtube_studio_mcp.tools.videos import (
     _normalize_publish_at,
+    _normalize_recording_date,
     _summary,
     _validate_privacy,
     build_upload_body,
@@ -60,6 +68,7 @@ def _upload_body(**overrides):
         "default_language": None,
         "default_audio_language": None,
         "localizations": None,
+        "recording_date": None,
     }
     payload.update(overrides)
     return build_upload_body(**payload)
@@ -200,6 +209,53 @@ def test_validate_status_update_requires_disclosure() -> None:
         validate_status_update(True, None)
 
 
+def test_normalize_recording_date() -> None:
+    assert _normalize_recording_date("2026-10-15") == "2026-10-15T00:00:00Z"
+    assert _normalize_recording_date("2026-10-15T14:30:00+07:00") == "2026-10-15T07:30:00Z"
+    assert _normalize_recording_date(None) is None
+    with pytest.raises(ToolInputError, match="timezone"):
+        _normalize_recording_date("2026-10-15T14:30:00")
+    with pytest.raises(ToolInputError, match="ISO 8601"):
+        _normalize_recording_date("October 15")
+
+
+def test_build_upload_body_recording_date() -> None:
+    body = _upload_body(recording_date="2026-10-15")
+    assert body["recordingDetails"] == {"recordingDate": "2026-10-15T00:00:00Z"}
+    with pytest.raises(ToolInputError, match="ISO 8601"):
+        _upload_body(recording_date="not-a-date")
+
+
+def test_chapter_validation() -> None:
+    description = "00:00 Intro\n00:15 First chapter\n00:30 Second chapter"
+    assert parse_chapter_seconds(description) == [0, 15, 30]
+    errors, warnings = validate_chapters(description)
+    assert errors == []
+    assert warnings == []
+
+    errors, warnings = validate_chapters("")
+    assert errors == []
+    assert warnings
+
+    errors, _ = validate_chapters("00:00 A\n00:05 B")
+    assert any("at least 3" in error for error in errors)
+    assert any("shorter than 10" in error for error in errors)
+
+    errors, _ = validate_chapters("00:05 A\n00:15 B\n00:25 C")
+    assert any("00:00" in error for error in errors)
+
+    errors, _ = validate_chapters("00:00 A\n00:20 B\n00:20 C")
+    assert any("strictly increase" in error for error in errors)
+
+
+def test_validate_metadata_limits() -> None:
+    assert validate_metadata("Title", "Description", ["tag"], ["Alt"]) == []
+    assert any("UTF-16" in error for error in validate_metadata("😀" * 51, "", None, None))
+    assert any("5,000" in error for error in validate_metadata("Title", "😀" * 2501, None, None))
+    assert any("500" in error for error in validate_metadata("Title", "", ["x" * 501], None))
+    assert any("alt title" in error for error in validate_metadata("Title", "", None, ["😀" * 51]))
+
+
 def test_thumbnail_readiness() -> None:
     assert thumbnail_readiness({}) is None
     assert thumbnail_readiness({"processingDetails": {"processingStatus": "succeeded"}}) is None
@@ -236,6 +292,34 @@ def test_resolve_period_defaults_and_explicit() -> None:
         resolve_period("2026-01-01", "")
     with pytest.raises(ToolInputError, match="before"):
         resolve_period("2026-01-31", "2026-01-01")
+
+
+def test_previous_period_and_comparison() -> None:
+    start = date(2026, 11, 1)
+    end = date(2026, 11, 28)
+    assert previous_period(start, end) == (date(2026, 10, 4), date(2026, 10, 31))
+
+    current = {
+        "columnHeaders": [
+            {"name": "views"},
+            {"name": "estimatedMinutesWatched"},
+        ],
+        "rows": [[1200, 300.0]],
+    }
+    previous = {
+        "columnHeaders": [
+            {"name": "views"},
+            {"name": "estimatedMinutesWatched"},
+        ],
+        "rows": [[1000, 200.0]],
+    }
+    rendered = format_comparison(current, previous, "Previous period")
+    assert "1,200" in rendered
+    assert "1,000" in rendered
+    assert "+200" in rendered
+    assert "+20.0%" in rendered
+    assert "+100" in rendered
+    assert "+50.0%" in rendered
 
 
 def test_format_report_and_totals() -> None:
@@ -479,10 +563,12 @@ EXPECTED_TOOLS = {
     "youtube_set_thumbnail",
     "youtube_upload_caption",
     "youtube_upload_captions",
+    "youtube_upload_status",
     "youtube_upload_video",
     "youtube_update_playlist",
     "youtube_update_playlist_item",
     "youtube_update_video",
+    "youtube_validate_publish_package",
     "youtube_video_report",
 }
 

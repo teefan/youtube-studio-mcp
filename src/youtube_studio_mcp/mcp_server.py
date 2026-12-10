@@ -25,6 +25,7 @@ from youtube_studio_mcp.tools import (
     comments,
     diagnostics,
     playlists,
+    validation,
     videos,
 )
 
@@ -39,9 +40,13 @@ YouTube APIs. Typical workflow:
   Analytics can lag 48-72 hours; prefer complete days.
 - List videos with `youtube_list_videos` (uploads playlist, cheap) rather than
   repeated search.
-- Before uploading, call `youtube_probe_media` to check duration/aspect and get
-  a Shorts hint. Uploads default to private; never make a video public without
-  explicit user confirmation (`confirm_public=True`).
+- Before uploading, call `youtube_validate_publish_package` and
+  `youtube_probe_media` to check metadata, chapters, thumbnails, captions and
+  duration/aspect. Uploads default to private; never make a video public
+  without explicit user confirmation (`confirm_public=True`).
+- For large 4K masters, pass `background=True` to `youtube_upload_video` and
+  poll `youtube_upload_status`; a synchronous upload can block the client for
+  a long time.
 - `made_for_kids` is a legal audience declaration. Decide it explicitly for
   every upload; the tool refuses to guess.
 - Set `contains_synthetic_media=True` when narration uses a cloned or synthetic
@@ -77,6 +82,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
     comments.register(mcp, ctx)
     playlists.register(mcp, ctx)
     captions.register(mcp, ctx)
+    validation.register(mcp, ctx)
     diagnostics.register(mcp, ctx)
 
     if settings.read_only:

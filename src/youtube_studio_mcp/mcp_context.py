@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from youtube_studio_mcp.api.client import ApiClient
 from youtube_studio_mcp.config import Settings, get_settings
 from youtube_studio_mcp.quota import QuotaLedger
+from youtube_studio_mcp.uploads import UploadJobManager
 
 
 @dataclass
@@ -14,6 +15,7 @@ class AppContext:
     settings: Settings
     ledger: QuotaLedger
     api: ApiClient = field(init=False)
+    uploads: UploadJobManager = field(default_factory=UploadJobManager)
 
     def __post_init__(self) -> None:
         self.api = ApiClient(self.settings, self.ledger)
