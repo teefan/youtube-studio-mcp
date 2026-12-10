@@ -30,6 +30,7 @@ Early `0.1.0` scaffold, already usable end-to-end over MCP stdio:
 - channel/video analytics with Shorts-feed breakdowns and period comparisons
 - comments, playlist series operations, captions
 - local quota ledger and `doctor` CLI
+- 69 tests, ruff lint/format, and CI (`.github/workflows/ci.yml`)
 
 As with any code that can publish or delete, review the tool list and start in
 read-only mode until you trust the setup.
@@ -400,8 +401,8 @@ uv run ytstudio mcp --account ALIAS [--transport stdio|streamable-http] [--host 
 
 ```bash
 uv run pytest -q
-uv run ruff check src tests
-uv run ruff format --check src tests
+uv run ruff check .
+uv run ruff format --check .
 ```
 
 Layout:
@@ -429,4 +430,6 @@ validation/formatting logic.
 ## Design
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the capability map, architecture,
-safety invariants, error model, roadmap, and open questions.
+safety invariants, error model, roadmap, and open questions. For the current
+snapshot, known limitations, and next steps, see
+[`docs/HANDOFF.md`](docs/HANDOFF.md).

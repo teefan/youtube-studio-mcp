@@ -1,8 +1,9 @@
 # Design — youtube-studio-mcp
 
-Status: **v0.1, core and vlog-packaging workflows working**. This document
-covers what the project is, what it deliberately is not, and how the pieces fit
-as the tool surface evolves.
+Status: **v0.1, core and vlog-packaging workflows working**.
+Last updated: **2026-12-10**. For the current snapshot, limitations, and next
+steps, see [`HANDOFF.md`](HANDOFF.md). This document covers what the project is,
+what it deliberately is not, and how the pieces fit as the tool surface evolves.
 
 ## 1. Problem
 
@@ -367,7 +368,7 @@ Residual risks:
 
 ## 13. Roadmap
 
-### Phase 1 — foundation (this scaffold)
+### Phase 1 — foundation (shipped)
 
 - OAuth, token refresh, scope profiles, read-only mode
 - Multi-account aliases with per-account token files, quota ledgers, and exports
@@ -375,6 +376,8 @@ Residual risks:
 - Comments list/post/reply/moderate/delete
 - Playlists with item ordering, notes, and cover images
 - Captions list/upload/batch/download, plus merge-safe video localizations
+- Background upload jobs, publish-package validation, recording dates
+- Shorts/watch playback-location analytics and previous-period comparisons
 - stdio + streamable HTTP, CLI, tests, docs
 
 ### Phase 2 — operational depth
@@ -404,24 +407,25 @@ Residual risks:
 
 ## 14. Open questions
 
-1. **Tool visibility in read-only mode.** v0.1 keeps write tools registered but
-   refuses calls. Hiding them at registration time is cleaner for some hosts but
-   requires splitting each module into read/write registration functions.
-2. **Upload resumability.** Background jobs and the resumable protocol now cover
-   long uploads and transient HTTP errors, but a process restart still loses the
-   session URI. Persisting it would make 4K resume fully restart-safe.
-3. **Quota blocking.** Should the server warn/stop before the search/upload
-   buckets are exhausted, knowing the ledger is incomplete? Probably warn, not
-   block.
-4. **Analytics caching.** Re-querying every report is quota-cheap but repetitive.
-   A local cache with a TTL could make daily summaries faster and enable
-   week-over-week comparisons.
-5. **OAuth verification.** For personal use, Testing is fine but re-auth is
-   weekly. Document the operational trade-off clearly (done in README).
-6. **Upload defaults.** Resolved: `made_for_kids` is now required, with no
+1. **Tool visibility in read-only mode — open.** v0.1 keeps write tools
+   registered but refuses calls. Hiding them at registration time is cleaner for
+   some hosts but requires splitting each module into read/write registration.
+2. **Upload resumability — partial.** Background jobs and the resumable
+   protocol cover long uploads and transient HTTP errors, but a process restart
+   still loses the session URI. Persisting it would make 4K resume fully
+   restart-safe.
+3. **Quota blocking — open.** Should the server warn/stop before the
+   search/upload buckets are exhausted, knowing the ledger is incomplete?
+   Probably warn, not block.
+4. **Analytics caching — open.** Re-querying every report is quota-cheap but
+   repetitive. A local cache with a TTL could make daily summaries faster and
+   enable week-over-week comparisons.
+5. **OAuth verification — known trade-off.** For personal use, Testing is fine
+   but re-auth is weekly; README documents the operational trade-off.
+6. **Upload defaults — resolved.** `made_for_kids` is now required, with no
    silent default, because it is a legal audience declaration. The tool docs
    and server instructions explain the choice.
-7. **Account switching UX.** One server per alias is safe but duplicates the tool
-   list in the client. A future host-side account picker or MCP session-scoped
-   account selector could reduce context cost without allowing cross-channel
-   mistakes.
+7. **Account switching UX — open.** One server per alias is safe but duplicates
+   the tool list in the client. A future host-side account picker or
+   MCP session-scoped account selector could reduce context cost without
+   allowing cross-channel mistakes.

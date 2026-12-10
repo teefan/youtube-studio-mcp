@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -671,3 +672,16 @@ def test_build_server_registers_expected_tools(settings: Settings) -> None:
     assert tools["youtube_validate_publish_package"].annotations.open_world_hint is False
     assert tools["youtube_list_videos"].annotations.open_world_hint is True
     assert tools["youtube_download_caption"].annotations.read_only_hint is False
+
+
+def test_readme_design_and_handoff_track_tool_surface() -> None:
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    design = (root / "docs/DESIGN.md").read_text(encoding="utf-8")
+    handoff = (root / "docs/HANDOFF.md").read_text(encoding="utf-8")
+    count = len(EXPECTED_TOOLS)
+
+    assert f"{count} MCP tools" in readme
+    assert f"registers {count} tools" in design
+    assert not [name for name in EXPECTED_TOOLS if f"`{name}`" not in readme]
+    assert not [name for name in EXPECTED_TOOLS if f"`{name}`" not in handoff]
